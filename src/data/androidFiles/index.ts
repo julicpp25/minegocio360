@@ -43,6 +43,8 @@ export const PROJECT_TREE_SUMMARY = `vozcaja-pos-android/
 │               │   ├── OwnerAuthScreen.kt
 │               │   └── EmployeeAuthScreen.kt
 │               ├── license/LicenseBlockedScreen.kt
+│               ├── home/MainHomeScreen.kt
+│               ├── store/MyStoreScreen.kt
 │               ├── pos/ShiftPosScreen.kt
 │               ├── catalog/CatalogCleanupScreen.kt
 │               └── admin/AdminDashboardScreen.kt

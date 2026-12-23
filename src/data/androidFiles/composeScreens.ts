@@ -6,7 +6,7 @@ export const COMPOSE_SCREEN_FILES: AndroidFile[] = [
     name: 'AppNavHost.kt',
     language: 'kotlin',
     category: 'ui',
-    summary: 'Navegación Compose con validación automática de licencia en tiempo real.',
+    summary: 'Navegación Compose simplificada: 2 caminos en inicio y acceso unificado a MainHomeScreen.',
     content: `package pe.vozcaja.pos.ui.navigation
 
 import androidx.compose.runtime.Composable
@@ -17,23 +17,19 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import pe.vozcaja.pos.ui.admin.AdminDashboardScreen
 import pe.vozcaja.pos.ui.auth.AuthViewModel
 import pe.vozcaja.pos.ui.auth.EmployeeAuthScreen
 import pe.vozcaja.pos.ui.auth.OwnerAuthScreen
 import pe.vozcaja.pos.ui.auth.RoleSelectorScreen
-import pe.vozcaja.pos.ui.catalog.CatalogCleanupScreen
+import pe.vozcaja.pos.ui.home.MainHomeScreen
 import pe.vozcaja.pos.ui.license.LicenseBlockedScreen
-import pe.vozcaja.pos.ui.pos.ShiftPosScreen
 
 object Routes {
     const val ROLE_SELECTOR = "role_selector"
     const val OWNER_AUTH = "owner_auth"
     const val EMPLOYEE_AUTH = "employee_auth"
     const val LICENSE_BLOCKED = "license_blocked"
-    const val SHIFT_POS = "shift_pos"
-    const val CATALOG_CLEANUP = "catalog_cleanup"
-    const val ADMIN_PANEL = "admin_panel"
+    const val MAIN_HOME = "main_home"
 }
 
 @Composable
@@ -42,9 +38,10 @@ fun AppNavHost(authViewModel: AuthViewModel = viewModel()) {
     val state by authViewModel.uiState.collectAsState()
 
     // Si en tiempo real la licencia pasa a suspended/expired, bloqueamos la operación de ventas
+    // (El Super Admin mantiene acceso a su pestaña para reactivar cualquier tienda)
     LaunchedEffect(state.activeStore?.licenseStatus, state.activeStore?.isAdminBlocked) {
         val store = state.activeStore ?: return@LaunchedEffect
-        if (!store.canOperate) {
+        if (!store.canOperate && !state.isSuperAdmin) {
             navController.navigate(Routes.LICENSE_BLOCKED) {
                 popUpTo(Routes.ROLE_SELECTOR) { inclusive = false }
             }
@@ -55,8 +52,7 @@ fun AppNavHost(authViewModel: AuthViewModel = viewModel()) {
         composable(Routes.ROLE_SELECTOR) {
             RoleSelectorScreen(
                 onOwnerClick = { navController.navigate(Routes.OWNER_AUTH) },
-                onEmployeeClick = { navController.navigate(Routes.EMPLOYEE_AUTH) },
-                onAdminClick = { navController.navigate(Routes.ADMIN_PANEL) }
+                onEmployeeClick = { navController.navigate(Routes.EMPLOYEE_AUTH) }
             )
         }
         composable(Routes.OWNER_AUTH) {
@@ -64,7 +60,11 @@ fun AppNavHost(authViewModel: AuthViewModel = viewModel()) {
                 viewModel = authViewModel,
                 onBack = { navController.popBackStack() },
                 onSuccess = { store ->
-                    val dest = if (store.canOperate) Routes.SHIFT_POS else Routes.LICENSE_BLOCKED
+                    val dest = if (store.canOperate || state.isSuperAdmin) {
+                        Routes.MAIN_HOME
+                    } else {
+                        Routes.LICENSE_BLOCKED
+                    }
                     navController.navigate(dest) {
                         popUpTo(Routes.ROLE_SELECTOR) { inclusive = true }
                     }
@@ -76,7 +76,7 @@ fun AppNavHost(authViewModel: AuthViewModel = viewModel()) {
                 viewModel = authViewModel,
                 onBack = { navController.popBackStack() },
                 onSuccess = { store ->
-                    val dest = if (store.canOperate) Routes.SHIFT_POS else Routes.LICENSE_BLOCKED
+                    val dest = if (store.canOperate) Routes.MAIN_HOME else Routes.LICENSE_BLOCKED
                     navController.navigate(dest) {
                         popUpTo(Routes.ROLE_SELECTOR) { inclusive = true }
                     }
@@ -98,28 +98,18 @@ fun AppNavHost(authViewModel: AuthViewModel = viewModel()) {
                 }
             )
         }
-        composable(Routes.SHIFT_POS) {
-            ShiftPosScreen(
+        composable(Routes.MAIN_HOME) {
+            MainHomeScreen(
                 store = state.activeStore,
                 shift = state.activeShift,
-                onOpenCatalog = { navController.navigate(Routes.CATALOG_CLEANUP) },
+                isOwner = state.isOwnerSession,
+                isSuperAdmin = state.isSuperAdmin,
                 onLogout = {
                     authViewModel.clearSession()
                     navController.navigate(Routes.ROLE_SELECTOR) {
                         popUpTo(0) { inclusive = true }
                     }
                 }
-            )
-        }
-        composable(Routes.CATALOG_CLEANUP) {
-            CatalogCleanupScreen(
-                storeId = state.activeStore?.id.orEmpty(),
-                onBack = { navController.popBackStack() }
-            )
-        }
-        composable(Routes.ADMIN_PANEL) {
-            AdminDashboardScreen(
-                onBack = { navController.popBackStack() }
             )
         }
     }
@@ -131,7 +121,7 @@ fun AppNavHost(authViewModel: AuthViewModel = viewModel()) {
     name: 'AuthViewModel.kt',
     language: 'kotlin',
     category: 'ui',
-    summary: 'ViewModel de autenticación (Dueño Google + PIN y Colaborador codigoTienda + nombre + PIN) con observador de licencia.',
+    summary: 'ViewModel de autenticación práctica Correo + PIN, Google opcional y rol Super Admin automático.',
     content: `package pe.vozcaja.pos.ui.auth
 
 import androidx.lifecycle.ViewModel
@@ -142,6 +132,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import pe.vozcaja.pos.data.model.AppRoles
 import pe.vozcaja.pos.data.model.Shift
 import pe.vozcaja.pos.data.model.Store
 import pe.vozcaja.pos.data.repository.FirestoreRepository
@@ -154,7 +145,10 @@ data class AuthUiState(
     val supportWhatsapp: String = "51987654321",
     val activeStore: Store? = null,
     val activeShift: Shift? = null,
-    val errorMessage: String? = null
+    val isOwnerSession: Boolean = false,
+    val isSuperAdmin: Boolean = false,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null
 )
 
 class AuthViewModel(
@@ -182,10 +176,16 @@ class AuthViewModel(
 
     fun onGoogleAccountPicked(idToken: String, email: String) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
             repository.signInWithGoogleIdToken(idToken)
                 .onSuccess {
-                    _uiState.update { it.copy(loading = false, selectedGoogleEmail = email) }
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            selectedGoogleEmail = email,
+                            infoMessage = "Cuenta Google vinculada: \$email"
+                        )
+                    }
                     refreshTrialConfig()
                 }
                 .onFailure { err ->
@@ -194,17 +194,32 @@ class AuthViewModel(
         }
     }
 
+    fun onGooglePickerError(message: String) {
+        _uiState.update { it.copy(errorMessage = null, infoMessage = message) }
+    }
+
     fun registerOwnerStore(
+        email: String,
         storeName: String,
         whatsapp: String,
         pin: String,
         onReady: (Store) -> Unit
     ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
-            repository.registerStore(storeName, whatsapp, pin)
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
+            repository.registerStoreWithEmailAndPin(email, storeName, whatsapp, pin)
                 .onSuccess { store ->
-                    _uiState.update { it.copy(loading = false, activeStore = store) }
+                    val superAdmin = repository.isCurrentUserSuperAdmin(store.ownerEmail) ||
+                        AppRoles.isSuperAdminEmail(store.ownerEmail)
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            activeStore = store,
+                            activeShift = null,
+                            isOwnerSession = true,
+                            isSuperAdmin = superAdmin
+                        )
+                    }
                     watchLicense(store.id)
                     onReady(store)
                 }
@@ -214,12 +229,22 @@ class AuthViewModel(
         }
     }
 
-    fun loginOwner(pin: String, onReady: (Store) -> Unit) {
+    fun loginOwner(email: String, pin: String, onReady: (Store) -> Unit) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
-            repository.loginOwnerWithPin(pin)
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
+            repository.loginOwnerWithEmailAndPin(email, pin)
                 .onSuccess { store ->
-                    _uiState.update { it.copy(loading = false, activeStore = store) }
+                    val superAdmin = repository.isCurrentUserSuperAdmin(store.ownerEmail) ||
+                        AppRoles.isSuperAdminEmail(store.ownerEmail)
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            activeStore = store,
+                            activeShift = null,
+                            isOwnerSession = true,
+                            isSuperAdmin = superAdmin
+                        )
+                    }
                     watchLicense(store.id)
                     onReady(store)
                 }
@@ -236,14 +261,16 @@ class AuthViewModel(
         onReady: (Store) -> Unit
     ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
             repository.loginEmployeeAndOpenShift(storeCode, employeeName, pin)
                 .onSuccess { (store, shift) ->
                     _uiState.update {
                         it.copy(
                             loading = false,
                             activeStore = store,
-                            activeShift = if (store.canOperate) shift else null
+                            activeShift = if (store.canOperate) shift else null,
+                            isOwnerSession = false,
+                            isSuperAdmin = false
                         )
                     }
                     watchLicense(store.id)
@@ -268,7 +295,16 @@ class AuthViewModel(
 
     fun clearSession() {
         storeObserverJob?.cancel()
-        _uiState.update { it.copy(activeStore = null, activeShift = null, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                activeStore = null,
+                activeShift = null,
+                isOwnerSession = false,
+                isSuperAdmin = false,
+                errorMessage = null,
+                infoMessage = null
+            )
+        }
     }
 }
 `,
@@ -278,7 +314,7 @@ class AuthViewModel(
     name: 'RoleSelectorScreen.kt',
     language: 'kotlin',
     category: 'ui',
-    summary: 'Pantalla inicial con 2 caminos claros: Dueño / Registrar tienda y Colaborador / Entrar al turno.',
+    summary: 'Pantalla inicial limpia con solo 2 caminos: Dueño / Mi tienda y Colaborador / Turno.',
     content: `package pe.vozcaja.pos.ui.auth
 
 import androidx.compose.foundation.layout.Arrangement
@@ -292,7 +328,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -301,13 +336,12 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun RoleSelectorScreen(
     onOwnerClick: () -> Unit,
-    onEmployeeClick: () -> Unit,
-    onAdminClick: () -> Unit
+    onEmployeeClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 40.dp),
+            .padding(horizontal = 24.dp, vertical = 48.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column {
@@ -331,7 +365,7 @@ fun RoleSelectorScreen(
                     .fillMaxWidth()
                     .height(54.dp)
             ) {
-                Text("Soy dueño / Registrar tienda")
+                Text("Soy dueño / Mi tienda")
             }
 
             OutlinedButton(
@@ -341,13 +375,6 @@ fun RoleSelectorScreen(
                     .height(54.dp)
             ) {
                 Text("Soy colaborador / Entrar al turno")
-            }
-
-            TextButton(
-                onClick = onAdminClick,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Acceso panel administrativo")
             }
         }
     }
@@ -359,18 +386,19 @@ fun RoleSelectorScreen(
     name: 'OwnerAuthScreen.kt',
     language: 'kotlin',
     category: 'ui',
-    summary: 'Registro e inicio de sesión del dueño con Credential Manager (Google) y PIN de negocio.',
+    summary: 'Registro y login práctico con Correo + PIN (4-6 dígitos) + selector de Google opcional.',
     content: `package pe.vozcaja.pos.ui.auth
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -380,6 +408,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -407,16 +436,29 @@ fun OwnerAuthScreen(
     val picker = remember(context) { GoogleAccountPicker(context) }
     val state by viewModel.uiState.collectAsState()
 
-    var mode by remember { mutableIntStateOf(0) } // 0 = Registrar, 1 = Iniciar sesión
+    var mode by remember { mutableIntStateOf(0) } // 0 = Registrar, 1 = Ya tengo tienda
+    var email by remember { mutableStateOf("") }
     var storeName by remember { mutableStateOf("") }
     var whatsapp by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
 
+    LaunchedEffect(Unit) {
+        viewModel.refreshTrialConfig()
+    }
+
+    LaunchedEffect(state.selectedGoogleEmail) {
+        val picked = state.selectedGoogleEmail
+        if (!picked.isNullOrBlank()) {
+            email = picked
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         TextButton(onClick = onBack) { Text("Volver") }
 
@@ -424,23 +466,37 @@ fun OwnerAuthScreen(
             text = "Cuenta de dueño",
             style = MaterialTheme.typography.headlineSmall
         )
+        Text(
+            text = "Ingresa tu correo y un PIN de 4 a 6 dígitos. Si entras con tu correo principal de administrador, verás la pestaña Super Admin dentro de la app.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
         TabRow(selectedTabIndex = mode) {
             Tab(selected = mode == 0, onClick = { mode = 0 }, text = { Text("Registrar tienda") })
             Tab(selected = mode == 1, onClick = { mode = 1 }, text = { Text("Ya tengo tienda") })
         }
 
+        OutlinedTextField(
+            value = email,
+            onValueChange = { email = it },
+            label = { Text("Tu correo (ej. tunegocio@gmail.com)") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
         OutlinedButton(
             onClick = {
                 scope.launch {
-                    picker.pickAccount().onSuccess { acc ->
-                        viewModel.onGoogleAccountPicked(acc.idToken, acc.email)
-                    }
+                    picker.pickAccount()
+                        .onSuccess { acc -> viewModel.onGoogleAccountPicked(acc.idToken, acc.email) }
+                        .onFailure { err -> viewModel.onGooglePickerError(err.message ?: "Usa Correo + PIN arriba.") }
                 }
             },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(state.selectedGoogleEmail ?: "Elegir cuenta Google del celular")
+            Text("Elegir cuenta Google del celular (opcional)")
         }
 
         if (mode == 0) {
@@ -478,28 +534,37 @@ fun OwnerAuthScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
+        state.infoMessage?.let { info ->
+            Text(text = info, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+        }
+
         state.errorMessage?.let { error ->
             Text(text = error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        Row(modifier = Modifier.fillMaxWidth()) {
-            Button(
-                enabled = !state.loading && state.selectedGoogleEmail != null && pin.length in 4..6,
-                onClick = {
-                    if (mode == 0) {
-                        viewModel.registerOwnerStore(storeName, whatsapp, pin, onSuccess)
-                    } else {
-                        viewModel.loginOwner(pin, onSuccess)
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-            ) {
-                Text(if (mode == 0) "Crear tienda y generar código" else "Entrar a mi tienda")
-            }
+        Button(
+            enabled = !state.loading && email.contains("@") && pin.length in 4..6 &&
+                (mode == 1 || storeName.trim().length >= 2),
+            onClick = {
+                if (mode == 0) {
+                    viewModel.registerOwnerStore(email, storeName, whatsapp, pin, onSuccess)
+                } else {
+                    viewModel.loginOwner(email, pin, onSuccess)
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+        ) {
+            Text(
+                when {
+                    state.loading -> "Ingresando..."
+                    mode == 0 -> "Crear tienda y entrar"
+                    else -> "Entrar a mi tienda"
+                }
+            )
         }
     }
 }
@@ -604,6 +669,237 @@ fun EmployeeAuthScreen(
                 .height(52.dp)
         ) {
             Text("Iniciar turno")
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/pe/vozcaja/pos/ui/home/MainHomeScreen.kt',
+    name: 'MainHomeScreen.kt',
+    language: 'kotlin',
+    category: 'ui',
+    summary: 'Contenedor principal con barra inferior: Caja, Catálogo, Mi tienda y pestaña Super Admin solo para tu correo principal.',
+    content: `package pe.vozcaja.pos.ui.home
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Storefront
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import pe.vozcaja.pos.data.model.Shift
+import pe.vozcaja.pos.data.model.Store
+import pe.vozcaja.pos.ui.admin.AdminDashboardScreen
+import pe.vozcaja.pos.ui.catalog.CatalogCleanupScreen
+import pe.vozcaja.pos.ui.pos.ShiftPosScreen
+import pe.vozcaja.pos.ui.store.MyStoreScreen
+
+@Composable
+fun MainHomeScreen(
+    store: Store?,
+    shift: Shift?,
+    isOwner: Boolean,
+    isSuperAdmin: Boolean,
+    onLogout: () -> Unit
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.Mic, contentDescription = "Caja") },
+                    label = { Text("Caja") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.QrCode2, contentDescription = "Catálogo") },
+                    label = { Text("Catálogo") }
+                )
+                if (isOwner) {
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        icon = { Icon(Icons.Default.Storefront, contentDescription = "Mi tienda") },
+                        label = { Text("Mi tienda") }
+                    )
+                }
+                if (isSuperAdmin) {
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                        icon = { Icon(Icons.Default.AdminPanelSettings, contentDescription = "Super Admin") },
+                        label = { Text("Super Admin") }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(modifier = Modifier.padding(innerPadding)) {
+            when (selectedTab) {
+                0 -> ShiftPosScreen(
+                    store = store,
+                    shift = shift,
+                    onOpenCatalog = { selectedTab = 1 },
+                    onLogout = onLogout
+                )
+                1 -> CatalogCleanupScreen(
+                    storeId = store?.id.orEmpty(),
+                    onBack = { selectedTab = 0 }
+                )
+                2 -> MyStoreScreen(
+                    store = store,
+                    onLogout = onLogout
+                )
+                3 -> AdminDashboardScreen(
+                    onBack = { selectedTab = 0 }
+                )
+            }
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/pe/vozcaja/pos/ui/store/MyStoreScreen.kt',
+    name: 'MyStoreScreen.kt',
+    language: 'kotlin',
+    category: 'ui',
+    summary: 'Panel propio del dueño: código de tienda, licencia y alta/revocación de colaboradores.',
+    content: `package pe.vozcaja.pos.ui.store
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import pe.vozcaja.pos.data.model.Store
+import pe.vozcaja.pos.data.repository.FirestoreRepository
+
+@Composable
+fun MyStoreScreen(
+    store: Store?,
+    repository: FirestoreRepository = remember { FirestoreRepository() },
+    onLogout: () -> Unit
+) {
+    val activeStore = store ?: return
+    val scope = rememberCoroutineScope()
+    val employees by repository.observeEmployees(activeStore.id).collectAsState(initial = emptyList())
+
+    var newEmpName by remember { mutableStateOf("") }
+    var newEmpPin by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(activeStore.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(
+            text = "Código para colaboradores: \${activeStore.code} · Plan: \${activeStore.licensePlan} (\${activeStore.licenseStatus})",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        HorizontalDivider()
+
+        Text("Agregar colaborador", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = newEmpName,
+                onValueChange = { newEmpName = it },
+                label = { Text("Nombre") },
+                singleLine = true,
+                modifier = Modifier.weight(1.2f)
+            )
+            OutlinedTextField(
+                value = newEmpPin,
+                onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) newEmpPin = it },
+                label = { Text("PIN") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                singleLine = true,
+                modifier = Modifier.weight(0.8f)
+            )
+        }
+        Button(
+            enabled = newEmpName.trim().length >= 2 && newEmpPin.length in 4..6,
+            onClick = {
+                scope.launch {
+                    repository.addEmployee(activeStore.id, newEmpName, newEmpPin)
+                        .onSuccess {
+                            feedback = "Colaborador \${it.name} agregado con PIN protegido."
+                            newEmpName = ""
+                            newEmpPin = ""
+                        }
+                        .onFailure { feedback = it.message }
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Guardar colaborador")
+        }
+
+        feedback?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(employees, key = { it.id }) { emp ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column {
+                        Text(emp.name, fontWeight = FontWeight.Medium)
+                        Text(if (emp.active) "Habilitado" else "Revocado", style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(onClick = {
+                        scope.launch { repository.setEmployeeActive(activeStore.id, emp.id, !emp.active) }
+                    }) {
+                        Text(if (emp.active) "Revocar" else "Reactivar")
+                    }
+                }
+                HorizontalDivider()
+            }
+        }
+
+        OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth()) {
+            Text("Cerrar sesión")
         }
     }
 }
@@ -1002,7 +1298,7 @@ fun CatalogCleanupScreen(
     name: 'AdminDashboardScreen.kt',
     language: 'kotlin',
     category: 'ui',
-    summary: 'Panel Administrativo protegido por admins/{uid}: lista tiendas, filtra free_trial, habilita/suspende licencias y elimina tiendas.',
+    summary: 'Pestaña Super Admin integrada dentro de la cuenta principal: lista tiendas, filtra free_trial, activa/suspende y elimina.',
     content: `package pe.vozcaja.pos.ui.admin
 
 import androidx.compose.foundation.layout.Arrangement
@@ -1020,7 +1316,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -1042,13 +1337,8 @@ fun AdminDashboardScreen(
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var isSuperAdmin by remember { mutableStateOf<Boolean?>(null) }
-    var filterPlan by remember { mutableStateOf<String?>(LicensePlan.FREE_TRIAL) }
+    var filterPlan by remember { mutableStateOf<String?>(null) }
     val stores by repository.observeAllStores(filterPlan).collectAsState(initial = emptyList())
-
-    LaunchedEffect(Unit) {
-        isSuperAdmin = repository.isCurrentUserSuperAdmin()
-    }
 
     Column(
         modifier = Modifier
@@ -1057,22 +1347,26 @@ fun AdminDashboardScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Panel administrativo", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            TextButton(onClick = onBack) { Text("Cerrar") }
-        }
-
-        if (isSuperAdmin == false) {
-            Text(
-                text = "Acceso restringido. Tu UID no figura en admins/{uid} con role: superadmin.",
-                color = MaterialTheme.colorScheme.error
-            )
-            return
+            Column {
+                Text("Super Admin", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("\${stores.size} tiendas visibles", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextButton(onClick = onBack) { Text("Ir a Caja") }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { filterPlan = null }) { Text("Todas") }
             OutlinedButton(onClick = { filterPlan = LicensePlan.FREE_TRIAL }) { Text("free_trial") }
             OutlinedButton(onClick = { filterPlan = LicensePlan.FREE }) { Text("free") }
+        }
+
+        if (stores.isEmpty()) {
+            Text(
+                text = "Aún no hay tiendas registradas con este filtro.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 16.dp)
+            )
         }
 
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {

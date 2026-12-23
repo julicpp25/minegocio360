@@ -43,6 +43,16 @@ object PinHasher {
         return MessageDigest.isEqual(computed, expected)
     }
 
+    /**
+     * Deriva una clave fuerte (>= 32 chars) para Firebase Auth (Correo + Contraseña)
+     * a partir de un PIN de 4-6 dígitos sin guardar jamás el PIN en texto plano.
+     */
+    fun deriveAuthPassword(email: String, pin: String): String {
+        val input = "vozcaja-auth-v1:${email.trim().lowercase()}:${pin.trim()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.toHex()
+    }
+
     private fun derive(chars: CharArray, salt: ByteArray, iterations: Int): ByteArray {
         val spec = PBEKeySpec(chars, salt, iterations, KEY_LENGTH_BITS)
         return try {

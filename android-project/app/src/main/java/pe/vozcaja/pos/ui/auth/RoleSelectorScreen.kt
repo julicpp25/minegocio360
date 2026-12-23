@@ -11,7 +11,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -20,13 +19,12 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun RoleSelectorScreen(
     onOwnerClick: () -> Unit,
-    onEmployeeClick: () -> Unit,
-    onAdminClick: () -> Unit
+    onEmployeeClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 40.dp),
+            .padding(horizontal = 24.dp, vertical = 48.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column {
@@ -50,7 +48,7 @@ fun RoleSelectorScreen(
                     .fillMaxWidth()
                     .height(54.dp)
             ) {
-                Text("Soy dueño / Registrar tienda")
+                Text("Soy dueño / Mi tienda")
             }
 
             OutlinedButton(
@@ -60,13 +58,6 @@ fun RoleSelectorScreen(
                     .height(54.dp)
             ) {
                 Text("Soy colaborador / Entrar al turno")
-            }
-
-            TextButton(
-                onClick = onAdminClick,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Acceso panel administrativo")
             }
         }
     }

@@ -76,6 +76,8 @@ export type SimulatorScreen =
   | 'employee_auth'
   | 'shift_pos'
   | 'catalog_cleanup'
+  | 'my_store'
+  | 'super_admin'
   | 'license_blocked';
 
 export type ActiveSession =

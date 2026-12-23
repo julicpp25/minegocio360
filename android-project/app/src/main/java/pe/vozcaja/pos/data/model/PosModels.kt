@@ -13,6 +13,13 @@ object LicensePlan {
     const val FREE = "free"
 }
 
+object AppRoles {
+    const val SUPER_ADMIN_EMAIL = "juliocporrasp1985@gmail.com"
+
+    fun isSuperAdminEmail(email: String?): Boolean =
+        email?.trim()?.equals(SUPER_ADMIN_EMAIL, ignoreCase = true) == true
+}
+
 data class Store(
     val id: String = "",
     val code: String = "",

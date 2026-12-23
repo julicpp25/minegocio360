@@ -524,6 +524,31 @@ export default function App() {
     [handleUpdateStore]
   );
 
+  const handleAddEmployee = useCallback(
+    async (storeId: string, name: string, pin: string) => {
+      const cleanName = name.trim();
+      if (cleanName.length < 2) {
+        return { ok: false, error: 'Ingresa el nombre del colaborador.' };
+      }
+      if (!/^\d{4,6}$/.test(pin.trim())) {
+        return { ok: false, error: 'El PIN debe tener entre 4 y 6 dígitos.' };
+      }
+      const pinHash = await hashPin(pin);
+      const newEmp: EmployeeDoc = {
+        id: `emp_${Date.now()}`,
+        storeId,
+        name: cleanName,
+        pinHash,
+        active: true,
+        createdAt: new Date().toISOString(),
+      };
+      setEmployees((prev) => [newEmp, ...prev]);
+      notify(`Colaborador ${cleanName} agregado con PIN protegido.`);
+      return { ok: true };
+    },
+    [notify]
+  );
+
   const handleToggleEmployeeActive = useCallback(
     (employeeId: string, active: boolean) => {
       setEmployees((prev) =>
@@ -652,6 +677,10 @@ export default function App() {
                   onRecordSale={handleRecordSale}
                   onCloseShift={handleCloseShift}
                   onAssignBarcode={handleAssignBarcode}
+                  onAddEmployee={handleAddEmployee}
+                  onToggleEmployeeActive={handleToggleEmployeeActive}
+                  onUpdateLicense={handleUpdateLicense}
+                  onDeleteStore={handleDeleteStore}
                   onLogout={() => {
                     setSession(null);
                     setScreen('role_selector');

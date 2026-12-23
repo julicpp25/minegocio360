@@ -10,8 +10,10 @@ import {
   Mic,
   MicOff,
   Plus,
+  Shield,
   ShieldAlert,
   Store,
+  Trash2,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -19,6 +21,7 @@ import type {
   ActiveSession,
   CatalogItemDoc,
   EmployeeDoc,
+  LicenseStatus,
   SaleDoc,
   ShiftDoc,
   SimulatorScreen,
@@ -74,6 +77,10 @@ interface PhoneSimulatorProps {
     barcode: string;
     referencePrice: number;
   }) => void;
+  onAddEmployee: (storeId: string, name: string, pin: string) => Promise<{ ok: boolean; error?: string }>;
+  onToggleEmployeeActive: (employeeId: string, active: boolean) => void;
+  onUpdateLicense: (storeId: string, status: LicenseStatus) => void;
+  onDeleteStore: (storeId: string) => void;
   onLogout: () => void;
 }
 
@@ -120,6 +127,10 @@ export function PhoneSimulator({
   onRecordSale,
   onCloseShift,
   onAssignBarcode,
+  onAddEmployee,
+  onToggleEmployeeActive,
+  onUpdateLicense,
+  onDeleteStore,
   onLogout,
 }: PhoneSimulatorProps) {
   // Owner auth form state
@@ -152,6 +163,23 @@ export function PhoneSimulator({
   const [editingItemKey, setEditingItemKey] = useState<string | null>(null);
   const [barcodeDraft, setBarcodeDraft] = useState('');
   const [structuredNameDraft, setStructuredNameDraft] = useState('');
+
+  // My Store employee form state
+  const [newEmpName, setNewEmpName] = useState('');
+  const [newEmpPin, setNewEmpPin] = useState('');
+  const [newEmpError, setNewEmpError] = useState<string | null>(null);
+  const [adminPlanFilter, setAdminPlanFilter] = useState<'all' | 'free_trial' | 'free'>('all');
+
+  const isSuperAdmin =
+    activeStore?.ownerEmail.toLowerCase() === 'juliocporrasp1985@gmail.com' ||
+    (session?.role === 'owner' &&
+      session.userEmail.toLowerCase() === 'juliocporrasp1985@gmail.com');
+
+  const showBottomBar =
+    screen === 'shift_pos' ||
+    screen === 'catalog_cleanup' ||
+    screen === 'my_store' ||
+    screen === 'super_admin';
 
   const storeSales = useMemo(() => {
     if (!activeStore) return [];
@@ -401,8 +429,10 @@ export function PhoneSimulator({
             { id: 'role_selector', label: 'Inicio' },
             { id: 'owner_auth', label: 'Dueño' },
             { id: 'employee_auth', label: 'Colaborador' },
-            { id: 'shift_pos', label: 'Voz' },
+            { id: 'shift_pos', label: 'Caja' },
             { id: 'catalog_cleanup', label: 'Catálogo' },
+            { id: 'my_store', label: 'Mi tienda' },
+            { id: 'super_admin', label: 'Admin' },
             { id: 'license_blocked', label: 'Bloqueo' },
           ] as { id: SimulatorScreen; label: string }[]
         ).map((tab) => (
@@ -464,9 +494,9 @@ export function PhoneSimulator({
                     className="w-full min-h-[58px] px-4 py-3.5 rounded-2xl bg-[#0E7C5B] hover:bg-[#0B6549] text-white flex items-center justify-between transition-colors text-left"
                   >
                     <div>
-                      <div className="text-sm font-semibold">Soy dueño / Registrar tienda</div>
+                      <div className="text-sm font-semibold">Soy dueño / Mi tienda</div>
                       <div className="text-[11px] text-emerald-100 mt-0.5">
-                        Cuenta Google + PIN de negocio
+                        Correo + PIN (o cuenta Google)
                       </div>
                     </div>
                     <ChevronRight className="w-4 h-4 shrink-0" />
@@ -535,27 +565,24 @@ export function PhoneSimulator({
                 </div>
 
                 <form onSubmit={handleOwnerSubmit} className="mt-4 space-y-3 flex-1 flex flex-col">
-                  {/* Google Account Selector trigger */}
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                      Cuenta Google del dispositivo
+                  {/* Direct practical Email input + optional Google picker */}
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-medium text-slate-600">
+                      Tu correo
                     </label>
+                    <input
+                      type="email"
+                      value={selectedEmail}
+                      onChange={(e) => setSelectedEmail(e.target.value)}
+                      placeholder="tunegocio@gmail.com"
+                      className="w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 focus:outline-none focus:border-[#0E7C5B]"
+                    />
                     <button
                       type="button"
                       onClick={() => setPickerOpen(true)}
-                      className="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-left transition-colors"
+                      className="w-full py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-700 transition-colors"
                     >
-                      <div className="truncate pr-2">
-                        <div className="text-xs font-medium text-slate-900 truncate">
-                          {selectedEmail || 'Elegir cuenta Google'}
-                        </div>
-                        <div className="text-[10px] text-slate-500">
-                          Credential Manager · Selector nativo
-                        </div>
-                      </div>
-                      <span className="text-[11px] font-medium text-[#0E7C5B] shrink-0">
-                        Cambiar
-                      </span>
+                      Elegir cuenta Google del celular (opcional)
                     </button>
                   </div>
 
@@ -1174,7 +1201,213 @@ export function PhoneSimulator({
                 </div>
               </div>
             )}
+
+            {/* 7. MI TIENDA (Código + Colaboradores) */}
+            {screen === 'my_store' && activeStore && (
+              <div className="flex-1 flex flex-col bg-[#F8FAFC]">
+                <div className="px-4 py-3 bg-white border-b border-slate-200">
+                  <div className="text-sm font-bold text-slate-900 truncate">
+                    {activeStore.name}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Código: <span className="font-mono font-semibold text-slate-800">{activeStore.code}</span> · {activeStore.licensePlan} ({activeStore.licenseStatus})
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto slim-scroll p-4 space-y-3">
+                  <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
+                    <div className="text-xs font-semibold text-slate-900">Agregar colaborador</div>
+                    <div className="grid grid-cols-[1fr_88px] gap-2">
+                      <input
+                        type="text"
+                        value={newEmpName}
+                        onChange={(e) => setNewEmpName(e.target.value)}
+                        placeholder="Nombre"
+                        className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200"
+                      />
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={newEmpPin}
+                        onChange={(e) => setNewEmpPin(e.target.value.replace(/\D/g, ''))}
+                        placeholder="PIN"
+                        className="px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200"
+                      />
+                    </div>
+                    {newEmpError && <p className="text-[11px] text-[#B91C1C]">{newEmpError}</p>}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setNewEmpError(null);
+                        const res = await onAddEmployee(activeStore.id, newEmpName, newEmpPin);
+                        if (!res.ok) {
+                          setNewEmpError(res.error ?? 'Error al guardar colaborador.');
+                        } else {
+                          setNewEmpName('');
+                          setNewEmpPin('');
+                        }
+                      }}
+                      className="w-full py-2 rounded-lg bg-[#0E7C5B] text-white text-xs font-semibold"
+                    >
+                      Guardar colaborador
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {employees
+                      .filter((e) => e.storeId === activeStore.id)
+                      .map((emp) => (
+                        <div
+                          key={emp.id}
+                          className="bg-white border border-slate-200 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2"
+                        >
+                          <div>
+                            <div className="text-xs font-semibold text-slate-900">{emp.name}</div>
+                            <div className="text-[10.5px] text-slate-500">
+                              {emp.active ? 'Habilitado' : 'Revocado'} · pinHash PBKDF2
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => onToggleEmployeeActive(emp.id, !emp.active)}
+                            className={`px-2.5 py-1 text-[11px] font-medium rounded-md ${
+                              emp.active
+                                ? 'bg-red-50 text-[#B91C1C]'
+                                : 'bg-[#ECF7F3] text-[#0E7C5B]'
+                            }`}
+                          >
+                            {emp.active ? 'Revocar' : 'Reactivar'}
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 8. SUPER ADMIN INTEGRADO */}
+            {screen === 'super_admin' && (
+              <div className="flex-1 flex flex-col bg-[#F8FAFC]">
+                <div className="px-4 py-3 bg-white border-b border-slate-200">
+                  <div className="text-sm font-bold text-slate-900">Super Admin</div>
+                  <div className="text-[11px] text-slate-500">
+                    {stores.length} tiendas · {freeTrialUsed}/{trialConfig.trialCap} free_trial
+                  </div>
+                </div>
+
+                <div className="px-4 pt-3 flex gap-1">
+                  {(['all', 'free_trial', 'free'] as const).map((p) => (
+                    <button
+                      key={p}
+                      onClick={() => setAdminPlanFilter(p)}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md ${
+                        adminPlanFilter === p
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-white border border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {p === 'all' ? 'Todas' : p}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex-1 overflow-y-auto slim-scroll p-4 space-y-2">
+                  {stores
+                    .filter((s) => adminPlanFilter === 'all' || s.licensePlan === adminPlanFilter)
+                    .map((st) => (
+                      <div
+                        key={st.id}
+                        className="bg-white border border-slate-200 rounded-xl p-3 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 truncate">
+                              {st.name} · <span className="font-mono">{st.code}</span>
+                            </div>
+                            <div className="text-[10.5px] text-slate-500 truncate">
+                              {st.ownerEmail}
+                            </div>
+                          </div>
+                          <span
+                            className={`text-[10.5px] font-medium shrink-0 ${
+                              st.licenseStatus === 'active'
+                                ? 'text-[#0E7C5B]'
+                                : 'text-[#B91C1C]'
+                            }`}
+                          >
+                            {st.licenseStatus}
+                          </span>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={() =>
+                              onUpdateLicense(
+                                st.id,
+                                st.licenseStatus === 'active' ? 'suspended' : 'active'
+                              )
+                            }
+                            className="flex-1 py-1.5 text-[11px] font-medium rounded-lg bg-slate-900 text-white"
+                          >
+                            {st.licenseStatus === 'active' ? 'Suspender' : 'Activar'}
+                          </button>
+                          <button
+                            onClick={() => onDeleteStore(st.id)}
+                            aria-label="Eliminar tienda"
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-[#B91C1C]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
           </div>
+
+          {/* Unified Material 3 Bottom Navigation Bar */}
+          {showBottomBar && (
+            <div className="h-14 bg-white border-t border-slate-200 grid grid-flow-col auto-cols-fr shrink-0 px-1">
+              <button
+                onClick={() => onScreenChange('shift_pos')}
+                className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                  screen === 'shift_pos' ? 'text-[#0E7C5B]' : 'text-slate-500'
+                }`}
+              >
+                <Mic className="w-4 h-4" />
+                <span>Caja</span>
+              </button>
+              <button
+                onClick={() => onScreenChange('catalog_cleanup')}
+                className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                  screen === 'catalog_cleanup' ? 'text-[#0E7C5B]' : 'text-slate-500'
+                }`}
+              >
+                <Barcode className="w-4 h-4" />
+                <span>Catálogo</span>
+              </button>
+              <button
+                onClick={() => onScreenChange('my_store')}
+                className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                  screen === 'my_store' ? 'text-[#0E7C5B]' : 'text-slate-500'
+                }`}
+              >
+                <Store className="w-4 h-4" />
+                <span>Mi tienda</span>
+              </button>
+              {isSuperAdmin && (
+                <button
+                  onClick={() => onScreenChange('super_admin')}
+                  className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                    screen === 'super_admin' ? 'text-[#0E7C5B]' : 'text-slate-500'
+                  }`}
+                >
+                  <Shield className="w-4 h-4" />
+                  <span>Admin</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Android Gesture Bar */}
           <div className="h-5 bg-white flex items-center justify-center shrink-0">

@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import pe.vozcaja.pos.data.model.AppRoles
 import pe.vozcaja.pos.data.model.Shift
 import pe.vozcaja.pos.data.model.Store
 import pe.vozcaja.pos.data.repository.FirestoreRepository
@@ -20,7 +21,10 @@ data class AuthUiState(
     val supportWhatsapp: String = "51987654321",
     val activeStore: Store? = null,
     val activeShift: Shift? = null,
-    val errorMessage: String? = null
+    val isOwnerSession: Boolean = false,
+    val isSuperAdmin: Boolean = false,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null
 )
 
 class AuthViewModel(
@@ -48,10 +52,16 @@ class AuthViewModel(
 
     fun onGoogleAccountPicked(idToken: String, email: String) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
             repository.signInWithGoogleIdToken(idToken)
                 .onSuccess {
-                    _uiState.update { it.copy(loading = false, selectedGoogleEmail = email) }
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            selectedGoogleEmail = email,
+                            infoMessage = "Cuenta Google vinculada: $email"
+                        )
+                    }
                     refreshTrialConfig()
                 }
                 .onFailure { err ->
@@ -60,17 +70,32 @@ class AuthViewModel(
         }
     }
 
+    fun onGooglePickerError(message: String) {
+        _uiState.update { it.copy(errorMessage = null, infoMessage = message) }
+    }
+
     fun registerOwnerStore(
+        email: String,
         storeName: String,
         whatsapp: String,
         pin: String,
         onReady: (Store) -> Unit
     ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
-            repository.registerStore(storeName, whatsapp, pin)
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
+            repository.registerStoreWithEmailAndPin(email, storeName, whatsapp, pin)
                 .onSuccess { store ->
-                    _uiState.update { it.copy(loading = false, activeStore = store) }
+                    val superAdmin = repository.isCurrentUserSuperAdmin(store.ownerEmail) ||
+                        AppRoles.isSuperAdminEmail(store.ownerEmail)
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            activeStore = store,
+                            activeShift = null,
+                            isOwnerSession = true,
+                            isSuperAdmin = superAdmin
+                        )
+                    }
                     watchLicense(store.id)
                     onReady(store)
                 }
@@ -80,12 +105,22 @@ class AuthViewModel(
         }
     }
 
-    fun loginOwner(pin: String, onReady: (Store) -> Unit) {
+    fun loginOwner(email: String, pin: String, onReady: (Store) -> Unit) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
-            repository.loginOwnerWithPin(pin)
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
+            repository.loginOwnerWithEmailAndPin(email, pin)
                 .onSuccess { store ->
-                    _uiState.update { it.copy(loading = false, activeStore = store) }
+                    val superAdmin = repository.isCurrentUserSuperAdmin(store.ownerEmail) ||
+                        AppRoles.isSuperAdminEmail(store.ownerEmail)
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            activeStore = store,
+                            activeShift = null,
+                            isOwnerSession = true,
+                            isSuperAdmin = superAdmin
+                        )
+                    }
                     watchLicense(store.id)
                     onReady(store)
                 }
@@ -102,14 +137,16 @@ class AuthViewModel(
         onReady: (Store) -> Unit
     ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
+            _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
             repository.loginEmployeeAndOpenShift(storeCode, employeeName, pin)
                 .onSuccess { (store, shift) ->
                     _uiState.update {
                         it.copy(
                             loading = false,
                             activeStore = store,
-                            activeShift = if (store.canOperate) shift else null
+                            activeShift = if (store.canOperate) shift else null,
+                            isOwnerSession = false,
+                            isSuperAdmin = false
                         )
                     }
                     watchLicense(store.id)
@@ -134,6 +171,15 @@ class AuthViewModel(
 
     fun clearSession() {
         storeObserverJob?.cancel()
-        _uiState.update { it.copy(activeStore = null, activeShift = null, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                activeStore = null,
+                activeShift = null,
+                isOwnerSession = false,
+                isSuperAdmin = false,
+                errorMessage = null,
+                infoMessage = null
+            )
+        }
     }
 }

@@ -15,7 +15,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,13 +36,8 @@ fun AdminDashboardScreen(
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var isSuperAdmin by remember { mutableStateOf<Boolean?>(null) }
-    var filterPlan by remember { mutableStateOf<String?>(LicensePlan.FREE_TRIAL) }
+    var filterPlan by remember { mutableStateOf<String?>(null) }
     val stores by repository.observeAllStores(filterPlan).collectAsState(initial = emptyList())
-
-    LaunchedEffect(Unit) {
-        isSuperAdmin = repository.isCurrentUserSuperAdmin()
-    }
 
     Column(
         modifier = Modifier
@@ -52,22 +46,26 @@ fun AdminDashboardScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Panel administrativo", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            TextButton(onClick = onBack) { Text("Cerrar") }
-        }
-
-        if (isSuperAdmin == false) {
-            Text(
-                text = "Acceso restringido. Tu UID no figura en admins/{uid} con role: superadmin.",
-                color = MaterialTheme.colorScheme.error
-            )
-            return
+            Column {
+                Text("Super Admin", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("${stores.size} tiendas visibles", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextButton(onClick = onBack) { Text("Ir a Caja") }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { filterPlan = null }) { Text("Todas") }
             OutlinedButton(onClick = { filterPlan = LicensePlan.FREE_TRIAL }) { Text("free_trial") }
             OutlinedButton(onClick = { filterPlan = LicensePlan.FREE }) { Text("free") }
+        }
+
+        if (stores.isEmpty()) {
+            Text(
+                text = "Aún no hay tiendas registradas con este filtro.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 16.dp)
+            )
         }
 
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {

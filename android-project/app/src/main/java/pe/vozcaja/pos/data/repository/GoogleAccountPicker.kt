@@ -53,7 +53,11 @@ class GoogleAccountPicker(private val context: Context) {
         } catch (cancel: GetCredentialCancellationException) {
             Result.failure(IllegalStateException("Selección de cuenta cancelada."))
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(
+                IllegalStateException(
+                    "Google Sign-In requiere SHA-1 y google-services.json real en Firebase. Usa Correo + PIN debajo para entrar al instante."
+                )
+            )
         }
     }
 }

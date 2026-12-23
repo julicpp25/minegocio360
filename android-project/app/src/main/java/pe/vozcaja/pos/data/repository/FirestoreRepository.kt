@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import pe.vozcaja.pos.core.security.PinHasher
+import pe.vozcaja.pos.data.model.AppRoles
 import pe.vozcaja.pos.data.model.CatalogItem
 import pe.vozcaja.pos.data.model.Employee
 import pe.vozcaja.pos.data.model.LicensePlan
@@ -32,14 +33,22 @@ class FirestoreRepository(
     private val trialConfigRef = db.collection("config").document("trial")
     private val adminsRef = db.collection("admins")
 
+    private fun isUsingPlaceholderFirebase(): Boolean {
+        val projectId = runCatching { db.app.options.projectId }.getOrNull().orEmpty()
+        return projectId.isBlank() || projectId == "vozcaja-pos-demo"
+    }
+
     suspend fun signInWithGoogleIdToken(idToken: String): Result<String> = runCatching {
         val credential = GoogleAuthProvider.getCredential(idToken, null)
         val result = auth.signInWithCredential(credential).await()
         result.user?.uid ?: error("No se pudo autenticar la cuenta de Google.")
     }
 
-    suspend fun isCurrentUserSuperAdmin(): Boolean {
+    suspend fun isCurrentUserSuperAdmin(emailHint: String? = null): Boolean {
+        val currentEmail = emailHint ?: auth.currentUser?.email
+        if (AppRoles.isSuperAdminEmail(currentEmail)) return true
         val uid = auth.currentUser?.uid ?: return false
+        if (isUsingPlaceholderFirebase()) return false
         return runCatching {
             val snap = adminsRef.document(uid).get().await()
             snap.exists() && snap.getString("role") == "superadmin"
@@ -47,16 +56,33 @@ class FirestoreRepository(
     }
 
     /**
-     * Registra una nueva tienda con transacción atómica verificando el cupo trialCap (100 tiendas).
-     * Guarda únicamente pinHash (PBKDF2-SHA256 con sal), nunca el PIN en texto plano.
+     * Registro práctico por Correo + PIN (o con sesión Google ya activa).
+     * Si Firebase aún usa el placeholder de compilación, devuelve una tienda de prueba local
+     * para poder probar la app en el celular sin bloqueos.
      */
-    suspend fun registerStore(
+    suspend fun registerStoreWithEmailAndPin(
+        emailRaw: String,
         name: String,
         whatsapp: String,
         plainPin: String
     ): Result<Store> = runCatching {
-        val user = auth.currentUser ?: error("Selecciona una cuenta Google primero.")
+        val email = emailRaw.trim().lowercase(Locale.US)
+        require(email.contains("@") && email.contains(".")) { "Ingresa un correo válido." }
+        require(name.trim().length >= 2) { "Ingresa el nombre de tu tienda." }
         require(PinHasher.isValidPinFormat(plainPin)) { "El PIN debe tener entre 4 y 6 dígitos." }
+
+        if (isUsingPlaceholderFirebase()) {
+            return@runCatching LocalDemoMemory.registerStore(email, name.trim(), whatsapp.trim(), plainPin)
+        }
+
+        val currentUser = auth.currentUser
+        val uid = if (currentUser != null && currentUser.email.equals(email, ignoreCase = true)) {
+            currentUser.uid
+        } else {
+            val authPass = PinHasher.deriveAuthPassword(email, plainPin)
+            val created = auth.createUserWithEmailAndPassword(email, authPass).await()
+            created.user?.uid ?: error("No se pudo crear la cuenta.")
+        }
 
         val pinHash = PinHasher.hashPin(plainPin)
         val storeCode = generateUniqueStoreCode(name)
@@ -79,8 +105,8 @@ class FirestoreRepository(
             val payload = hashMapOf(
                 "code" to storeCode,
                 "name" to name.trim(),
-                "ownerUid" to user.uid,
-                "ownerEmail" to (user.email ?: ""),
+                "ownerUid" to uid,
+                "ownerEmail" to email,
                 "whatsapp" to whatsapp.trim(),
                 "pinHash" to pinHash,
                 "licenseStatus" to LicenseStatus.ACTIVE,
@@ -92,21 +118,20 @@ class FirestoreRepository(
 
             tx.set(storeDocRef, payload)
             tx.set(codeDocRef, mapOf("storeId" to storeDocRef.id, "active" to true))
-            tx.update(
-                trialConfigRef,
-                mapOf(
-                    "registeredTrialCount" to currentCount + 1,
-                    "updatedAt" to now
+            if (trialSnap.exists()) {
+                tx.update(
+                    trialConfigRef,
+                    mapOf("registeredTrialCount" to currentCount + 1, "updatedAt" to now)
                 )
-            )
+            }
         }.await()
 
         Store(
             id = storeDocRef.id,
             code = storeCode,
             name = name.trim(),
-            ownerUid = user.uid,
-            ownerEmail = user.email ?: "",
+            ownerUid = uid,
+            ownerEmail = email,
             whatsapp = whatsapp.trim(),
             pinHash = pinHash,
             licenseStatus = LicenseStatus.ACTIVE,
@@ -117,11 +142,27 @@ class FirestoreRepository(
         )
     }
 
-    suspend fun loginOwnerWithPin(plainPin: String): Result<Store> = runCatching {
-        val user = auth.currentUser ?: error("Inicia sesión con tu cuenta de Google.")
-        val query = storesRef.whereEqualTo("ownerUid", user.uid).limit(1).get().await()
+    suspend fun loginOwnerWithEmailAndPin(emailRaw: String, plainPin: String): Result<Store> = runCatching {
+        val email = emailRaw.trim().lowercase(Locale.US)
+        require(email.contains("@")) { "Ingresa un correo válido." }
+        require(PinHasher.isValidPinFormat(plainPin)) { "El PIN debe tener entre 4 y 6 dígitos." }
+
+        if (isUsingPlaceholderFirebase()) {
+            return@runCatching LocalDemoMemory.loginOwner(email, plainPin)
+        }
+
+        val currentUser = auth.currentUser
+        val uid = if (currentUser != null && currentUser.email.equals(email, ignoreCase = true)) {
+            currentUser.uid
+        } else {
+            val authPass = PinHasher.deriveAuthPassword(email, plainPin)
+            val signIn = auth.signInWithEmailAndPassword(email, authPass).await()
+            signIn.user?.uid ?: error("No se pudo iniciar sesión.")
+        }
+
+        val query = storesRef.whereEqualTo("ownerUid", uid).limit(1).get().await()
         val doc = query.documents.firstOrNull()
-            ?: error("No hay una tienda registrada con ${user.email}.")
+            ?: error("No hay una tienda registrada con $email.")
         val store = doc.toObject(Store::class.java)?.copy(id = doc.id)
             ?: error("Error al leer los datos de la tienda.")
 
@@ -129,6 +170,20 @@ class FirestoreRepository(
             throw SecurityException("PIN de negocio incorrecto.")
         }
         store
+    }
+
+    suspend fun registerStore(
+        name: String,
+        whatsapp: String,
+        plainPin: String
+    ): Result<Store> {
+        val email = auth.currentUser?.email ?: error("Selecciona una cuenta o ingresa tu correo.")
+        return registerStoreWithEmailAndPin(email, name, whatsapp, plainPin)
+    }
+
+    suspend fun loginOwnerWithPin(plainPin: String): Result<Store> {
+        val email = auth.currentUser?.email ?: error("Ingresa tu correo o elige tu cuenta Google.")
+        return loginOwnerWithEmailAndPin(email, plainPin)
     }
 
     /**
@@ -139,6 +194,9 @@ class FirestoreRepository(
         employeeName: String,
         plainPin: String
     ): Result<Pair<Store, Shift>> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            return@runCatching LocalDemoMemory.loginEmployee(storeCodeRaw, employeeName, plainPin)
+        }
         val storeCode = storeCodeRaw.trim().uppercase(Locale.US)
         val codeSnap = storeCodesRef.document(storeCode).get().await()
         val storeId = codeSnap.getString("storeId")
@@ -202,6 +260,9 @@ class FirestoreRepository(
         itemName: String,
         amount: Double
     ): Result<Unit> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            return@runCatching
+        }
         val saleRef = storesRef.document(storeId).collection("sales").document()
         val shiftRef = storesRef.document(storeId).collection("shifts").document(shiftId)
         val now = Timestamp.now()
@@ -232,6 +293,7 @@ class FirestoreRepository(
 
     suspend fun closeShift(storeId: String, shiftId: String, sentWhatsapp: Boolean): Result<Unit> =
         runCatching {
+            if (isUsingPlaceholderFirebase()) return@runCatching
             storesRef.document(storeId).collection("shifts").document(shiftId)
                 .update(
                     mapOf(
@@ -287,9 +349,64 @@ class FirestoreRepository(
     }
 
     // ------------------------------------------------------------------
-    // Panel Administrativo (requiere admins/{uid}.role == "superadmin")
+    // Colaboradores (pestaña Mi tienda)
+    // ------------------------------------------------------------------
+    fun observeEmployees(storeId: String): Flow<List<Employee>> = callbackFlow {
+        if (isUsingPlaceholderFirebase()) {
+            trySend(LocalDemoMemory.getEmployees(storeId))
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = storesRef.document(storeId).collection("employees")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { it.toObject(Employee::class.java)?.copy(id = it.id) }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun addEmployee(storeId: String, name: String, plainPin: String): Result<Employee> = runCatching {
+        require(name.trim().length >= 2) { "Ingresa el nombre del colaborador." }
+        require(PinHasher.isValidPinFormat(plainPin)) { "El PIN debe tener entre 4 y 6 dígitos." }
+        val pinHash = PinHasher.hashPin(plainPin)
+        val now = Timestamp.now()
+
+        if (isUsingPlaceholderFirebase()) {
+            return@runCatching LocalDemoMemory.addEmployee(storeId, name.trim(), pinHash)
+        }
+
+        val ref = storesRef.document(storeId).collection("employees").document()
+        val emp = Employee(id = ref.id, name = name.trim(), pinHash = pinHash, active = true, createdAt = now)
+        ref.set(
+            mapOf(
+                "name" to emp.name,
+                "pinHash" to emp.pinHash,
+                "active" to true,
+                "createdAt" to now
+            )
+        ).await()
+        emp
+    }
+
+    suspend fun setEmployeeActive(storeId: String, employeeId: String, active: Boolean): Result<Unit> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            LocalDemoMemory.setEmployeeActive(storeId, employeeId, active)
+            return@runCatching
+        }
+        storesRef.document(storeId).collection("employees").document(employeeId)
+            .update("active", active).await()
+    }
+
+    // ------------------------------------------------------------------
+    // Panel Super Admin (visible dentro de la app para SUPER_ADMIN_EMAIL / admins/{uid})
     // ------------------------------------------------------------------
     fun observeAllStores(filterPlan: String? = null): Flow<List<Store>> = callbackFlow {
+        if (isUsingPlaceholderFirebase()) {
+            trySend(LocalDemoMemory.listStores(filterPlan))
+            awaitClose {}
+            return@callbackFlow
+        }
         var query: Query = storesRef.orderBy("createdAt", Query.Direction.DESCENDING).limit(200)
         if (!filterPlan.isNullOrBlank()) {
             query = storesRef.whereEqualTo("licensePlan", filterPlan)
@@ -304,6 +421,9 @@ class FirestoreRepository(
     }
 
     suspend fun getTrialConfig(): TrialConfig {
+        if (isUsingPlaceholderFirebase()) {
+            return TrialConfig(trialCap = 100, registeredTrialCount = LocalDemoMemory.listStores("free_trial").size)
+        }
         val snap = trialConfigRef.get().await()
         return TrialConfig(
             trialCap = (snap.getLong("trialCap") ?: 100L).toInt(),
@@ -318,6 +438,10 @@ class FirestoreRepository(
         licensePlan: String,
         isAdminBlocked: Boolean
     ): Result<Unit> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            LocalDemoMemory.updateStoreLicense(storeId, licenseStatus, licensePlan, isAdminBlocked)
+            return@runCatching
+        }
         storesRef.document(storeId).update(
             mapOf(
                 "licenseStatus" to licenseStatus,
@@ -329,6 +453,10 @@ class FirestoreRepository(
     }
 
     suspend fun deleteStoreAndRevokeAccess(store: Store): Result<Unit> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            LocalDemoMemory.deleteStore(store.id)
+            return@runCatching
+        }
         db.runBatch { batch ->
             batch.delete(storeCodesRef.document(store.code))
             batch.delete(storesRef.document(store.id))
@@ -353,5 +481,98 @@ class FirestoreRepository(
             }
         }
         return "$prefix-${(System.currentTimeMillis() % 9999).toString().padStart(4, '0')}"
+    }
+}
+
+/**
+ * Respaldo en memoria solo cuando el APK aún compila con google-services.json placeholder.
+ * Permite probar registro, tienda, ventas y pestaña Super Admin en el celular al instante.
+ */
+object LocalDemoMemory {
+    private val stores = mutableListOf<Store>()
+    private val employees = mutableMapOf<String, MutableList<Employee>>()
+
+    fun registerStore(email: String, name: String, whatsapp: String, pin: String): Store {
+        val existing = stores.firstOrNull { it.ownerEmail.equals(email, ignoreCase = true) }
+        if (existing != null) {
+            error("Ya existe una tienda local con $email (${existing.code}). Usa \"Ya tengo tienda\".")
+        }
+        val prefix = name.filter { it.isLetter() }.uppercase(Locale.US).take(3).padEnd(3, 'X')
+        val code = "$prefix-${(200..999).random()}A"
+        val now = Timestamp.now()
+        val store = Store(
+            id = "local_${System.currentTimeMillis()}",
+            code = code,
+            name = name,
+            ownerUid = "local_uid_${email.hashCode()}",
+            ownerEmail = email,
+            whatsapp = whatsapp.ifBlank { "51999999999" },
+            pinHash = PinHasher.hashPin(pin),
+            licenseStatus = LicenseStatus.ACTIVE,
+            licensePlan = LicensePlan.FREE_TRIAL,
+            isAdminBlocked = false,
+            createdAt = now,
+            updatedAt = now
+        )
+        stores.add(0, store)
+        return store
+    }
+
+    fun loginOwner(email: String, pin: String): Store {
+        val store = stores.firstOrNull { it.ownerEmail.equals(email, ignoreCase = true) }
+            ?: error("Aún no creaste tu tienda en este dispositivo. Usa \"Registrar tienda\".")
+        if (!PinHasher.verifyPin(pin, store.pinHash)) {
+            throw SecurityException("PIN de negocio incorrecto.")
+        }
+        return store
+    }
+
+    fun listStores(filterPlan: String?): List<Store> =
+        if (filterPlan.isNullOrBlank()) stores.toList() else stores.filter { it.licensePlan == filterPlan }
+
+    fun updateStoreLicense(storeId: String, status: String, plan: String, blocked: Boolean) {
+        val idx = stores.indexOfFirst { it.id == storeId }
+        if (idx >= 0) {
+            stores[idx] = stores[idx].copy(licenseStatus = status, licensePlan = plan, isAdminBlocked = blocked, updatedAt = Timestamp.now())
+        }
+    }
+
+    fun deleteStore(storeId: String) {
+        stores.removeAll { it.id == storeId }
+        employees.remove(storeId)
+    }
+
+    fun getEmployees(storeId: String): List<Employee> = employees[storeId]?.toList().orEmpty()
+
+    fun addEmployee(storeId: String, name: String, pinHash: String): Employee {
+        val list = employees.getOrPut(storeId) { mutableListOf() }
+        val emp = Employee(id = "emp_${System.currentTimeMillis()}", name = name, pinHash = pinHash, active = true, createdAt = Timestamp.now())
+        list.add(0, emp)
+        return emp
+    }
+
+    fun loginEmployee(storeCodeRaw: String, employeeName: String, plainPin: String): Pair<Store, Shift> {
+        val store = stores.firstOrNull { it.code.equals(storeCodeRaw.trim(), ignoreCase = true) }
+            ?: error("Código de tienda no encontrado en este dispositivo.")
+        if (!store.canOperate) return Pair(store, Shift())
+        val emp = employees[store.id]?.firstOrNull {
+            it.active && it.name.equals(employeeName.trim(), ignoreCase = true)
+        } ?: error("Colaborador no encontrado o deshabilitado.")
+        if (!PinHasher.verifyPin(plainPin, emp.pinHash)) {
+            throw SecurityException("PIN de colaborador incorrecto.")
+        }
+        val shift = Shift(
+            id = "shift_${System.currentTimeMillis()}",
+            employeeId = emp.id,
+            employeeName = emp.name,
+            openedAt = Timestamp.now()
+        )
+        return Pair(store, shift)
+    }
+
+    fun setEmployeeActive(storeId: String, empId: String, active: Boolean) {
+        val list = employees[storeId] ?: return
+        val idx = list.indexOfFirst { it.id == empId }
+        if (idx >= 0) list[idx] = list[idx].copy(active = active)
     }
 }
