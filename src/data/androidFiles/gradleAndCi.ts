@@ -30,10 +30,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
       - name: Configurar Android SDK
         uses: android-actions/setup-android@v3
+
+      - name: Configurar Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
 
       # Opcional: si guardas google-services.json como secreto en base64 en GitHub Secrets
       - name: Inyectar google-services.json (si existe secreto)
@@ -66,11 +70,14 @@ jobs:
           EOF
           fi
 
-      - name: Dar permisos a gradlew
-        run: chmod +x ./gradlew
-
       - name: Compilar APK Debug
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
 
       - name: Subir APK Debug como artefacto
         uses: actions/upload-artifact@v4
