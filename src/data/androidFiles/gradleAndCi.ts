@@ -31,8 +31,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Preparar Android SDK preinstalado (API 35)
+        run: |
+          SDK_ROOT="\${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
       - name: Configurar Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
@@ -60,6 +66,14 @@ jobs:
                 "client_info": {
                   "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
                   "android_client_info": { "package_name": "pe.vozcaja.pos" }
+                },
+                "api_key": [{ "current_key": "AIzaSyDemoPlaceholderKey000000000000000" }],
+                "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+              },
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000001",
+                  "android_client_info": { "package_name": "pe.vozcaja.pos.debug" }
                 },
                 "api_key": [{ "current_key": "AIzaSyDemoPlaceholderKey000000000000000" }],
                 "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
