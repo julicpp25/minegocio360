@@ -95,6 +95,7 @@ fun AppNavHost(authViewModel: AuthViewModel = viewModel()) {
                 shift = state.activeShift,
                 isOwner = state.isOwnerSession,
                 isSuperAdmin = state.isSuperAdmin,
+                onStoreUpdated = { updated -> authViewModel.onStoreUpdated(updated) },
                 onLogout = {
                     authViewModel.clearSession()
                     navController.navigate(Routes.ROLE_SELECTOR) {

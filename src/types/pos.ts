@@ -5,7 +5,10 @@ export interface StoreDoc {
   id: string;
   code: string;
   name: string;
-  category: 'Bodega' | 'Tienda de ropa' | 'Minimarket';
+  category: string;
+  subCategory?: string;
+  rubricId?: string;
+  accentColor?: string;
   ownerEmail: string;
   whatsapp: string;
   pinHash: string; // Formato: pbkdf2$saltHex$hashHex (nunca texto plano)
@@ -36,6 +39,7 @@ export interface ShiftDoc {
   totalSales: number;
   saleCount: number;
   sentWhatsapp: boolean;
+  closedWithoutWhatsapp?: boolean;
 }
 
 export interface SaleDoc {
@@ -48,6 +52,7 @@ export interface SaleDoc {
   employeeName: string;
   shiftId: string;
   barcode: string | null;
+  note?: string;
   createdAt: string;
 }
 
@@ -58,6 +63,10 @@ export interface CatalogItemDoc {
   normalizedKey: string;
   barcode: string;
   referencePrice: number;
+  note?: string;
+  trackStock?: boolean;
+  stock?: number;
+  lowStockThreshold?: number;
   salesCount: number;
   totalRevenue: number;
   updatedAt: string;
@@ -70,12 +79,23 @@ export interface TrialConfigDoc {
   updatedAt: string;
 }
 
+export interface StoreBackupPayload {
+  version: number;
+  exportedAt: string;
+  stores: StoreDoc[];
+  employees: EmployeeDoc[];
+  shifts: ShiftDoc[];
+  sales: SaleDoc[];
+  catalog: CatalogItemDoc[];
+}
+
 export type SimulatorScreen =
   | 'role_selector'
   | 'owner_auth'
   | 'employee_auth'
   | 'shift_pos'
   | 'catalog_cleanup'
+  | 'history'
   | 'my_store'
   | 'super_admin'
   | 'license_blocked';

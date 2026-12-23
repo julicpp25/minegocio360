@@ -1,16 +1,26 @@
 package pe.vozcaja.pos.ui.auth
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -27,15 +37,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import pe.vozcaja.pos.core.rubric.RubricCatalog
 import pe.vozcaja.pos.data.model.Store
 import pe.vozcaja.pos.data.repository.GoogleAccountPicker
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OwnerAuthScreen(
     viewModel: AuthViewModel,
@@ -46,12 +62,18 @@ fun OwnerAuthScreen(
     val scope = rememberCoroutineScope()
     val picker = remember(context) { GoogleAccountPicker(context) }
     val state by viewModel.uiState.collectAsState()
+    val isPlaceholder = remember { viewModel.isPlaceholderFirebase() }
 
-    var mode by remember { mutableIntStateOf(0) } // 0 = Registrar, 1 = Ya tengo tienda
-    var email by remember { mutableStateOf("") }
+    var mode by remember { mutableIntStateOf(0) } // 0 = Registrar, 1 = Ya tengo cuenta
+    var email by remember { mutableStateOf(viewModel.getLastOwnerEmail()) }
     var storeName by remember { mutableStateOf("") }
     var whatsapp by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
+
+    var selectedRubric by remember { mutableStateOf(RubricCatalog.all.first()) }
+    var selectedSubCategory by remember { mutableStateOf(RubricCatalog.all.first().subCategories.first()) }
+    var categoryMenuOpen by remember { mutableStateOf(false) }
+    var subCategoryMenuOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.refreshTrialConfig()
@@ -59,9 +81,7 @@ fun OwnerAuthScreen(
 
     LaunchedEffect(state.selectedGoogleEmail) {
         val picked = state.selectedGoogleEmail
-        if (!picked.isNullOrBlank()) {
-            email = picked
-        }
+        if (!picked.isNullOrBlank()) email = picked
     }
 
     Column(
@@ -73,19 +93,16 @@ fun OwnerAuthScreen(
     ) {
         TextButton(onClick = onBack) { Text("Volver") }
 
+        Text(text = "Cuenta de dueño", style = MaterialTheme.typography.headlineSmall)
         Text(
-            text = "Cuenta de dueño",
-            style = MaterialTheme.typography.headlineSmall
-        )
-        Text(
-            text = "Ingresa tu correo y un PIN de 4 a 6 dígitos. Si entras con tu correo principal de administrador, verás la pestaña Super Admin dentro de la app.",
+            text = "Elige tu rubro para adaptar etiquetas y colores de tu negocio.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
         TabRow(selectedTabIndex = mode) {
-            Tab(selected = mode == 0, onClick = { mode = 0 }, text = { Text("Registrar tienda") })
-            Tab(selected = mode == 1, onClick = { mode = 1 }, text = { Text("Ya tengo tienda") })
+            Tab(selected = mode == 0, onClick = { mode = 0 }, text = { Text("Registrar negocio") })
+            Tab(selected = mode == 1, onClick = { mode = 1 }, text = { Text("Ya tengo cuenta") })
         }
 
         OutlinedTextField(
@@ -97,30 +114,123 @@ fun OwnerAuthScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
-        OutlinedButton(
-            onClick = {
-                scope.launch {
-                    picker.pickAccount()
-                        .onSuccess { acc -> viewModel.onGoogleAccountPicked(acc.idToken, acc.email) }
-                        .onFailure { err -> viewModel.onGooglePickerError(err.message ?: "Usa Correo + PIN arriba.") }
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Elegir cuenta Google del celular (opcional)")
-        }
-
-        if (mode == 0) {
+        // Solo mostramos el selector de Google cuando hay Firebase real configurado
+        if (!isPlaceholder) {
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        picker.pickAccount()
+                            .onSuccess { acc -> viewModel.onGoogleAccountPicked(acc.idToken, acc.email) }
+                            .onFailure { err -> viewModel.onGooglePickerError(err.message ?: "Ingresa tu correo arriba.") }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Elegir cuenta Google del celular (opcional)")
+            }
+        } else {
             Text(
-                text = "Cupo gratuito de prueba: ${state.trialCount} / ${state.trialCap} tiendas",
+                text = "Modo prueba: escribe tu correo directo arriba (el selector Google se activa al conectar Firebase real).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        if (mode == 0) {
+            ExposedDropdownMenuBox(
+                expanded = categoryMenuOpen,
+                onExpandedChange = { categoryMenuOpen = !categoryMenuOpen }
+            ) {
+                OutlinedTextField(
+                    value = selectedRubric.category,
+                    onValueChange = {},
+                    readOnly = true,
+                    label = { Text("Categoría del negocio") },
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = categoryMenuOpen) },
+                    modifier = Modifier
+                        .menuAnchor()
+                        .fillMaxWidth()
+                )
+                ExposedDropdownMenu(
+                    expanded = categoryMenuOpen,
+                    onDismissRequest = { categoryMenuOpen = false }
+                ) {
+                    RubricCatalog.all.forEach { rubric ->
+                        DropdownMenuItem(
+                            text = { Text(rubric.category) },
+                            onClick = {
+                                selectedRubric = rubric
+                                selectedSubCategory = rubric.subCategories.first()
+                                categoryMenuOpen = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            ExposedDropdownMenuBox(
+                expanded = subCategoryMenuOpen,
+                onExpandedChange = { subCategoryMenuOpen = !subCategoryMenuOpen }
+            ) {
+                OutlinedTextField(
+                    value = selectedSubCategory,
+                    onValueChange = {},
+                    readOnly = true,
+                    label = { Text("Sub-rubro") },
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = subCategoryMenuOpen) },
+                    modifier = Modifier
+                        .menuAnchor()
+                        .fillMaxWidth()
+                )
+                ExposedDropdownMenu(
+                    expanded = subCategoryMenuOpen,
+                    onDismissRequest = { subCategoryMenuOpen = false }
+                ) {
+                    selectedRubric.subCategories.forEach { sub ->
+                        DropdownMenuItem(
+                            text = { Text(sub) },
+                            onClick = {
+                                selectedSubCategory = sub
+                                subCategoryMenuOpen = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Vista previa del tema y etiquetas dinámicas del rubro elegido
+            val softColor = remember(selectedRubric.softHex) {
+                Color(android.graphics.Color.parseColor(selectedRubric.softHex))
+            }
+            val accentColor = remember(selectedRubric.accentHex) {
+                Color(android.graphics.Color.parseColor(selectedRubric.accentHex))
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(softColor)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "${selectedRubric.labelCatalog} · ${selectedRubric.labelStaff} · ${selectedRubric.labelNote}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium
+                )
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(accentColor)
+                )
+            }
 
             OutlinedTextField(
                 value = storeName,
                 onValueChange = { storeName = it },
-                label = { Text("Nombre de la tienda") },
+                label = { Text("Nombre del negocio") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -132,6 +242,12 @@ fun OwnerAuthScreen(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
+            )
+
+            Text(
+                text = "Cupo gratuito de prueba: ${state.trialCount} / ${state.trialCap} negocios",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
@@ -160,7 +276,17 @@ fun OwnerAuthScreen(
                 (mode == 1 || storeName.trim().length >= 2),
             onClick = {
                 if (mode == 0) {
-                    viewModel.registerOwnerStore(email, storeName, whatsapp, pin, onSuccess)
+                    viewModel.registerOwnerStore(
+                        email = email,
+                        storeName = storeName,
+                        whatsapp = whatsapp,
+                        pin = pin,
+                        category = selectedRubric.category,
+                        subCategory = selectedSubCategory,
+                        rubricId = selectedRubric.id,
+                        accentColor = selectedRubric.accentHex,
+                        onReady = onSuccess
+                    )
                 } else {
                     viewModel.loginOwner(email, pin, onSuccess)
                 }
@@ -172,8 +298,8 @@ fun OwnerAuthScreen(
             Text(
                 when {
                     state.loading -> "Ingresando..."
-                    mode == 0 -> "Crear tienda y entrar"
-                    else -> "Entrar a mi tienda"
+                    mode == 0 -> "Crear negocio y entrar"
+                    else -> "Entrar a mi negocio"
                 }
             )
         }

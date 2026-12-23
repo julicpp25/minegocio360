@@ -74,16 +74,37 @@ class AuthViewModel(
         _uiState.update { it.copy(errorMessage = null, infoMessage = message) }
     }
 
+    fun isPlaceholderFirebase(): Boolean = repository.isUsingPlaceholderFirebase()
+
+    fun getLastOwnerEmail(): String = repository.getLastOwnerEmail()
+
+    fun onStoreUpdated(updated: Store) {
+        _uiState.update { it.copy(activeStore = updated) }
+    }
+
     fun registerOwnerStore(
         email: String,
         storeName: String,
         whatsapp: String,
         pin: String,
+        category: String = "Alimentos y bebidas",
+        subCategory: String = "Bodega / Minimarket",
+        rubricId: String = "food_retail",
+        accentColor: String = "#0E7C5B",
         onReady: (Store) -> Unit
     ) {
         viewModelScope.launch {
             _uiState.update { it.copy(loading = true, errorMessage = null, infoMessage = null) }
-            repository.registerStoreWithEmailAndPin(email, storeName, whatsapp, pin)
+            repository.registerStoreWithEmailAndPin(
+                emailRaw = email,
+                name = storeName,
+                whatsapp = whatsapp,
+                plainPin = pin,
+                category = category,
+                subCategory = subCategory,
+                rubricId = rubricId,
+                accentColor = accentColor
+            )
                 .onSuccess { store ->
                     val superAdmin = repository.isCurrentUserSuperAdmin(store.ownerEmail) ||
                         AppRoles.isSuperAdminEmail(store.ownerEmail)

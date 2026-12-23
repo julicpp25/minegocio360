@@ -24,6 +24,10 @@ data class Store(
     val id: String = "",
     val code: String = "",
     val name: String = "",
+    val category: String = "Alimentos y bebidas",
+    val subCategory: String = "Bodega / Minimarket",
+    val rubricId: String = "food_retail",
+    val accentColor: String = "#0E7C5B",
     val ownerUid: String = "",
     val ownerEmail: String = "",
     val whatsapp: String = "",
@@ -54,7 +58,8 @@ data class Shift(
     val closedAt: Timestamp? = null,
     val totalSales: Double = 0.0,
     val saleCount: Int = 0,
-    val sentWhatsapp: Boolean = false
+    val sentWhatsapp: Boolean = false,
+    val closedWithoutWhatsapp: Boolean = false
 )
 
 data class Sale(
@@ -66,6 +71,7 @@ data class Sale(
     val employeeName: String = "",
     val shiftId: String = "",
     val barcode: String? = null,
+    val note: String? = null,
     val createdAt: Timestamp? = null
 )
 
@@ -75,6 +81,10 @@ data class CatalogItem(
     val normalizedKey: String = "",
     val barcode: String = "",
     val referencePrice: Double = 0.0,
+    val note: String? = null,
+    val trackStock: Boolean = false,
+    val stock: Int = 0,
+    val lowStockThreshold: Int = 3,
     val salesCount: Int = 0,
     val totalRevenue: Double = 0.0,
     val updatedAt: Timestamp? = null

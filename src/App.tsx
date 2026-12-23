@@ -21,11 +21,14 @@ import type {
   SaleDoc,
   ShiftDoc,
   SimulatorScreen,
+  StoreBackupPayload,
   StoreDoc,
   TrialConfigDoc,
 } from './types/pos';
 import { downloadAndroidProjectZip } from './utils/exportZip';
 import { generateStoreCode, hashPin, verifyPin } from './utils/pinHash';
+
+const LAST_EMAIL_KEY = 'vozcaja_last_owner_email';
 
 const STORAGE_KEY = 'vozcaja_pos_workspace_v1';
 
@@ -77,6 +80,27 @@ export default function App() {
   const [screen, setScreen] = useState<SimulatorScreen>('role_selector');
   const [session, setSession] = useState<ActiveSession | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
+  const [lastOwnerEmail, setLastOwnerEmail] = useState<string>(() => {
+    try {
+      return localStorage.getItem(LAST_EMAIL_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -156,7 +180,10 @@ export default function App() {
   useEffect(() => {
     if (!session || !activeStore) return;
     const canOperate = activeStore.licenseStatus === 'active' && !activeStore.isAdminBlocked;
-    if (!canOperate && (screen === 'shift_pos' || screen === 'catalog_cleanup')) {
+    if (
+      !canOperate &&
+      (screen === 'shift_pos' || screen === 'catalog_cleanup' || screen === 'history')
+    ) {
       setScreen('license_blocked');
     } else if (canOperate && screen === 'license_blocked') {
       setScreen('shift_pos');
@@ -177,7 +204,10 @@ export default function App() {
     async (payload: {
       email: string;
       storeName: string;
-      category: StoreDoc['category'];
+      category: string;
+      subCategory?: string;
+      rubricId?: string;
+      accentColor?: string;
       whatsapp: string;
       pin: string;
     }) => {
@@ -210,6 +240,9 @@ export default function App() {
         code,
         name: payload.storeName,
         category: payload.category,
+        subCategory: payload.subCategory,
+        rubricId: payload.rubricId,
+        accentColor: payload.accentColor,
         ownerEmail: payload.email,
         whatsapp: payload.whatsapp.replace(/\D/g, '') || '51900000000',
         pinHash,
@@ -246,6 +279,12 @@ export default function App() {
           { email: payload.email, name: payload.email.split('@')[0] },
         ]);
       }
+      try {
+        localStorage.setItem(LAST_EMAIL_KEY, payload.email);
+      } catch {
+        // Ignore
+      }
+      setLastOwnerEmail(payload.email);
 
       setSession({
         role: 'owner',
@@ -300,6 +339,13 @@ export default function App() {
           ...prev,
         ]);
       }
+
+      try {
+        localStorage.setItem(LAST_EMAIL_KEY, store.ownerEmail);
+      } catch {
+        // Ignore
+      }
+      setLastOwnerEmail(store.ownerEmail);
 
       setSession({
         role: 'owner',
@@ -385,7 +431,13 @@ export default function App() {
   );
 
   const handleRecordSale = useCallback(
-    (payload: { rawVoiceText: string; itemName: string; amount: number }) => {
+    (payload: {
+      rawVoiceText: string;
+      itemName: string;
+      amount: number;
+      barcode?: string | null;
+      note?: string;
+    }) => {
       if (!activeStore) return;
       if (activeStore.licenseStatus !== 'active' || activeStore.isAdminBlocked) {
         setScreen('license_blocked');
@@ -393,6 +445,11 @@ export default function App() {
       }
       const now = new Date().toISOString();
       const shiftId = session?.shiftId ?? `shift_quick_${activeStore.id}`;
+      const normalizedItem = payload.itemName
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
       const sale: SaleDoc = {
         id: `sale_${Date.now()}`,
         storeId: activeStore.id,
@@ -402,7 +459,8 @@ export default function App() {
         employeeId: session?.role === 'employee' ? session.employeeId : 'owner',
         employeeName: session?.displayName ?? 'Dueño',
         shiftId,
-        barcode: null,
+        barcode: payload.barcode ?? null,
+        note: payload.note?.trim() || undefined,
         createdAt: now,
       };
       setSales((prev) => [sale, ...prev]);
@@ -417,23 +475,58 @@ export default function App() {
             : sh
         )
       );
+      // Descuento automático progresivo de stock si el producto está registrado con control de stock
+      setCatalog((prev) =>
+        prev.map((c) => {
+          if (c.storeId === activeStore.id && c.normalizedKey === normalizedItem) {
+            const nextStock =
+              c.trackStock && typeof c.stock === 'number' ? Math.max(0, c.stock - 1) : c.stock;
+            return {
+              ...c,
+              stock: nextStock,
+              salesCount: c.salesCount + 1,
+              totalRevenue: Number((c.totalRevenue + payload.amount).toFixed(2)),
+              updatedAt: now,
+            };
+          }
+          return c;
+        })
+      );
     },
     [activeStore, session]
   );
 
   const handleCloseShift = useCallback(
-    (sentWhatsapp: boolean) => {
+    (sentWhatsapp: boolean, closedWithoutWhatsapp = false) => {
       if (!session?.shiftId) return;
       setShifts((prev) =>
         prev.map((sh) =>
           sh.id === session.shiftId
-            ? { ...sh, closedAt: new Date().toISOString(), sentWhatsapp }
+            ? {
+                ...sh,
+                closedAt: new Date().toISOString(),
+                sentWhatsapp,
+                closedWithoutWhatsapp,
+              }
             : sh
         )
       );
-      notify('Turno cerrado y resumen preparado para WhatsApp.');
+      notify(
+        closedWithoutWhatsapp
+          ? 'Turno cerrado sin WhatsApp (registrado en historial).'
+          : 'Turno cerrado y resumen preparado para WhatsApp.'
+      );
     },
     [notify, session]
+  );
+
+  const handleVerifyOwnerPin = useCallback(
+    async (storeId: string, pin: string) => {
+      const store = stores.find((s) => s.id === storeId);
+      if (!store) return false;
+      return verifyPin(pin, store.pinHash);
+    },
+    [stores]
   );
 
   const handleAssignBarcode = useCallback(
@@ -442,6 +535,10 @@ export default function App() {
       itemName: string;
       barcode: string;
       referencePrice: number;
+      note?: string;
+      trackStock?: boolean;
+      stock?: number;
+      lowStockThreshold?: number;
     }) => {
       if (!activeStore) return;
       const now = new Date().toISOString();
@@ -457,13 +554,16 @@ export default function App() {
                   name: payload.itemName,
                   barcode: payload.barcode,
                   referencePrice: payload.referencePrice,
+                  note: payload.note,
+                  trackStock: payload.trackStock ?? c.trackStock ?? false,
+                  stock: payload.trackStock ? payload.stock ?? c.stock ?? 0 : undefined,
+                  lowStockThreshold: payload.lowStockThreshold ?? c.lowStockThreshold ?? 3,
                   updatedAt: now,
                 }
               : c
           );
         }
         return [
-          ...prev,
           {
             id: `cat_${Date.now()}`,
             storeId: activeStore.id,
@@ -471,10 +571,15 @@ export default function App() {
             normalizedKey: payload.normalizedKey,
             barcode: payload.barcode,
             referencePrice: payload.referencePrice,
+            note: payload.note,
+            trackStock: payload.trackStock ?? false,
+            stock: payload.trackStock ? payload.stock ?? 0 : undefined,
+            lowStockThreshold: payload.lowStockThreshold ?? 3,
             salesCount: 1,
             totalRevenue: payload.referencePrice,
             updatedAt: now,
           },
+          ...prev,
         ];
       });
       setSales((prev) =>
@@ -485,21 +590,51 @@ export default function App() {
             .toLowerCase()
             .trim();
           if (s.storeId === activeStore.id && k === payload.normalizedKey) {
-            return { ...s, barcode: payload.barcode, itemName: payload.itemName };
+            return { ...s, barcode: payload.barcode || s.barcode, itemName: payload.itemName };
           }
           return s;
         })
       );
-      notify(`Código ${payload.barcode} asignado a ${payload.itemName}.`);
+      notify(`Guardado en catálogo: ${payload.itemName}.`);
     },
     [activeStore, notify]
+  );
+
+  const handleAdjustStock = useCallback(
+    (itemId: string, delta: number) => {
+      const now = new Date().toISOString();
+      setCatalog((prev) =>
+        prev.map((c) =>
+          c.id === itemId
+            ? {
+                ...c,
+                trackStock: true,
+                stock: Math.max(0, (c.stock ?? 0) + delta),
+                updatedAt: now,
+              }
+            : c
+        )
+      );
+    },
+    []
   );
 
   const handleUpdateStore = useCallback(
     (
       storeId: string,
       patch: Partial<
-        Pick<StoreDoc, 'name' | 'whatsapp' | 'licenseStatus' | 'licensePlan' | 'isAdminBlocked'>
+        Pick<
+          StoreDoc,
+          | 'name'
+          | 'whatsapp'
+          | 'category'
+          | 'subCategory'
+          | 'rubricId'
+          | 'accentColor'
+          | 'licenseStatus'
+          | 'licensePlan'
+          | 'isAdminBlocked'
+        >
       >
     ) => {
       setStores((prev) =>
@@ -509,9 +644,91 @@ export default function App() {
             : s
         )
       );
-      notify('Cambios de tienda y licencia actualizados.');
+      notify('Cambios de tienda actualizados.');
     },
     [notify]
+  );
+
+  const handleExportBackup = useCallback(
+    (storeId: string) => {
+      const store = stores.find((s) => s.id === storeId);
+      const payload: StoreBackupPayload = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        stores: store ? [store] : stores,
+        employees: employees.filter((e) => !store || e.storeId === storeId),
+        shifts: shifts.filter((sh) => !store || sh.storeId === storeId),
+        sales: sales.filter((s) => !store || s.storeId === storeId),
+        catalog: catalog.filter((c) => !store || c.storeId === storeId),
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `vozcaja-respaldo-${(store?.code ?? 'tienda').toLowerCase()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify('Copia de seguridad descargada en JSON.');
+    },
+    [catalog, employees, notify, sales, shifts, stores]
+  );
+
+  const handleRestoreBackup = useCallback(
+    (rawJson: string) => {
+      try {
+        const parsed = JSON.parse(rawJson) as StoreBackupPayload;
+        if (!Array.isArray(parsed.stores) || !Array.isArray(parsed.sales)) {
+          return { ok: false, error: 'El archivo no es un respaldo válido de VozCaja.' };
+        }
+        const mergeById = <T extends { id: string }>(current: T[], incoming: T[]): T[] => {
+          const map = new Map<string, T>();
+          current.forEach((item) => map.set(item.id, item));
+          incoming.forEach((item) => map.set(item.id, item));
+          return Array.from(map.values());
+        };
+        setStores((prev) => mergeById(prev, parsed.stores));
+        setEmployees((prev) => mergeById(prev, parsed.employees ?? []));
+        setShifts((prev) => mergeById(prev, parsed.shifts ?? []));
+        setSales((prev) => mergeById(prev, parsed.sales ?? []));
+        setCatalog((prev) => mergeById(prev, parsed.catalog ?? []));
+        notify('Copia de seguridad restaurada correctamente.');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'No se pudo leer el archivo JSON.' };
+      }
+    },
+    [notify]
+  );
+
+  const handleExportCsv = useCallback(
+    (storeId: string) => {
+      const store = stores.find((s) => s.id === storeId);
+      const storeSales = sales.filter((s) => s.storeId === storeId);
+      const header = 'Fecha,Producto,Monto_Soles,Responsable,Texto_Voz,Codigo\n';
+      const rows = storeSales
+        .map((s) =>
+          [
+            new Date(s.createdAt).toLocaleString('es-PE'),
+            s.itemName,
+            s.amount.toFixed(2),
+            s.employeeName,
+            s.rawVoiceText,
+            s.barcode ?? '',
+          ]
+            .map((v) => `"${String(v).replace(/"/g, '""')}"`)
+            .join(',')
+        )
+        .join('\n');
+      const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ventas-${(store?.code ?? 'tienda').toLowerCase()}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify('Ventas exportadas en CSV (Excel).');
+    },
+    [notify, sales, stores]
   );
 
   const handleUpdateLicense = useCallback(
@@ -669,6 +886,8 @@ export default function App() {
                   catalog={catalog}
                   trialConfig={trialConfig}
                   googleAccounts={googleAccounts}
+                  lastOwnerEmail={lastOwnerEmail}
+                  isOnline={isOnline}
                   session={session}
                   activeStore={activeStore}
                   onRegisterOwner={handleRegisterOwner}
@@ -676,11 +895,17 @@ export default function App() {
                   onLoginEmployee={handleLoginEmployee}
                   onRecordSale={handleRecordSale}
                   onCloseShift={handleCloseShift}
+                  onVerifyOwnerPin={handleVerifyOwnerPin}
                   onAssignBarcode={handleAssignBarcode}
+                  onAdjustStock={handleAdjustStock}
+                  onUpdateStore={handleUpdateStore}
                   onAddEmployee={handleAddEmployee}
                   onToggleEmployeeActive={handleToggleEmployeeActive}
                   onUpdateLicense={handleUpdateLicense}
                   onDeleteStore={handleDeleteStore}
+                  onExportBackup={handleExportBackup}
+                  onRestoreBackup={handleRestoreBackup}
+                  onExportCsv={handleExportCsv}
                   onLogout={() => {
                     setSession(null);
                     setScreen('role_selector');

@@ -33,10 +33,12 @@ class FirestoreRepository(
     private val trialConfigRef = db.collection("config").document("trial")
     private val adminsRef = db.collection("admins")
 
-    private fun isUsingPlaceholderFirebase(): Boolean {
+    fun isUsingPlaceholderFirebase(): Boolean {
         val projectId = runCatching { db.app.options.projectId }.getOrNull().orEmpty()
         return projectId.isBlank() || projectId == "vozcaja-pos-demo"
     }
+
+    fun getLastOwnerEmail(): String = LocalDemoMemory.getLastOwnerEmail()
 
     suspend fun signInWithGoogleIdToken(idToken: String): Result<String> = runCatching {
         val credential = GoogleAuthProvider.getCredential(idToken, null)
@@ -56,23 +58,37 @@ class FirestoreRepository(
     }
 
     /**
-     * Registro práctico por Correo + PIN (o con sesión Google ya activa).
-     * Si Firebase aún usa el placeholder de compilación, devuelve una tienda de prueba local
-     * para poder probar la app en el celular sin bloqueos.
+     * Registro práctico por Correo + Rubro + PIN.
+     * En modo demo usa persistencia local SharedPreferences (LocalDemoMemory) para sobrevivir reinicios.
      */
     suspend fun registerStoreWithEmailAndPin(
         emailRaw: String,
         name: String,
         whatsapp: String,
-        plainPin: String
+        plainPin: String,
+        category: String = "Alimentos y bebidas",
+        subCategory: String = "Bodega / Minimarket",
+        rubricId: String = "food_retail",
+        accentColor: String = "#0E7C5B"
     ): Result<Store> = runCatching {
         val email = emailRaw.trim().lowercase(Locale.US)
         require(email.contains("@") && email.contains(".")) { "Ingresa un correo válido." }
-        require(name.trim().length >= 2) { "Ingresa el nombre de tu tienda." }
+        require(name.trim().length >= 2) { "Ingresa el nombre de tu negocio." }
         require(PinHasher.isValidPinFormat(plainPin)) { "El PIN debe tener entre 4 y 6 dígitos." }
 
+        LocalDemoMemory.saveLastOwnerEmail(email)
+
         if (isUsingPlaceholderFirebase()) {
-            return@runCatching LocalDemoMemory.registerStore(email, name.trim(), whatsapp.trim(), plainPin)
+            return@runCatching LocalDemoMemory.registerStore(
+                email = email,
+                name = name.trim(),
+                whatsapp = whatsapp.trim(),
+                pin = plainPin,
+                category = category,
+                subCategory = subCategory,
+                rubricId = rubricId,
+                accentColor = accentColor
+            )
         }
 
         val currentUser = auth.currentUser
@@ -105,6 +121,10 @@ class FirestoreRepository(
             val payload = hashMapOf(
                 "code" to storeCode,
                 "name" to name.trim(),
+                "category" to category,
+                "subCategory" to subCategory,
+                "rubricId" to rubricId,
+                "accentColor" to accentColor,
                 "ownerUid" to uid,
                 "ownerEmail" to email,
                 "whatsapp" to whatsapp.trim(),
@@ -130,6 +150,10 @@ class FirestoreRepository(
             id = storeDocRef.id,
             code = storeCode,
             name = name.trim(),
+            category = category,
+            subCategory = subCategory,
+            rubricId = rubricId,
+            accentColor = accentColor,
             ownerUid = uid,
             ownerEmail = email,
             whatsapp = whatsapp.trim(),
@@ -258,9 +282,22 @@ class FirestoreRepository(
         employeeName: String,
         rawVoiceText: String,
         itemName: String,
-        amount: Double
+        amount: Double,
+        barcode: String? = null,
+        note: String? = null
     ): Result<Unit> = runCatching {
         if (isUsingPlaceholderFirebase()) {
+            LocalDemoMemory.recordSale(
+                storeId = storeId,
+                shiftId = shiftId,
+                employeeId = employeeId,
+                employeeName = employeeName,
+                rawVoiceText = rawVoiceText,
+                itemName = itemName,
+                amount = amount,
+                barcode = barcode,
+                note = note
+            )
             return@runCatching
         }
         val saleRef = storesRef.document(storeId).collection("sales").document()
@@ -277,42 +314,206 @@ class FirestoreRepository(
                     "employeeId" to employeeId,
                     "employeeName" to employeeName,
                     "shiftId" to shiftId,
-                    "barcode" to null,
+                    "barcode" to barcode,
+                    "note" to note,
                     "createdAt" to now
                 )
             )
-            batch.update(
+            batch.set(
                 shiftRef,
                 mapOf(
                     "totalSales" to FieldValue.increment(amount),
                     "saleCount" to FieldValue.increment(1)
-                )
+                ),
+                com.google.firebase.firestore.SetOptions.merge()
             )
         }.await()
     }
 
-    suspend fun closeShift(storeId: String, shiftId: String, sentWhatsapp: Boolean): Result<Unit> =
-        runCatching {
-            if (isUsingPlaceholderFirebase()) return@runCatching
-            storesRef.document(storeId).collection("shifts").document(shiftId)
-                .update(
-                    mapOf(
-                        "closedAt" to Timestamp.now(),
-                        "sentWhatsapp" to sentWhatsapp
-                    )
-                ).await()
+    suspend fun closeShift(
+        storeId: String,
+        shiftId: String,
+        sentWhatsapp: Boolean,
+        closedWithoutWhatsapp: Boolean = false
+    ): Result<Unit> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            LocalDemoMemory.closeShift(storeId, shiftId, sentWhatsapp, closedWithoutWhatsapp)
+            return@runCatching
+        }
+        storesRef.document(storeId).collection("shifts").document(shiftId)
+            .set(
+                mapOf(
+                    "closedAt" to Timestamp.now(),
+                    "sentWhatsapp" to sentWhatsapp,
+                    "closedWithoutWhatsapp" to closedWithoutWhatsapp
+                ),
+                com.google.firebase.firestore.SetOptions.merge()
+            ).await()
+    }
+
+    suspend fun verifyOwnerPin(storeId: String, plainPin: String): Boolean {
+        if (isUsingPlaceholderFirebase()) {
+            val store = LocalDemoMemory.findStore(storeId) ?: return false
+            return PinHasher.verifyPin(plainPin, store.pinHash)
+        }
+        return runCatching {
+            val snap = storesRef.document(storeId).get().await()
+            val hash = snap.getString("pinHash") ?: return false
+            PinHasher.verifyPin(plainPin, hash)
+        }.getOrDefault(false)
+    }
+
+    suspend fun updateStoreRubricAndColor(
+        storeId: String,
+        rubricId: String,
+        category: String,
+        subCategory: String,
+        accentColor: String
+    ): Result<Store?> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            return@runCatching LocalDemoMemory.updateStoreRubricAndColor(
+                storeId, rubricId, category, subCategory, accentColor
+            )
+        }
+        storesRef.document(storeId).update(
+            mapOf(
+                "rubricId" to rubricId,
+                "category" to category,
+                "subCategory" to subCategory,
+                "accentColor" to accentColor,
+                "updatedAt" to Timestamp.now()
+            )
+        ).await()
+        storesRef.document(storeId).get().await().toObject(Store::class.java)?.copy(id = storeId)
+    }
+
+    fun observeStoreCatalog(storeId: String): Flow<List<CatalogItem>> {
+        if (isUsingPlaceholderFirebase()) {
+            return LocalDemoMemory.catalogFlow(storeId)
+        }
+        return callbackFlow {
+            val reg = storesRef.document(storeId).collection("catalog")
+                .addSnapshotListener { snap, _ ->
+                    val list = snap?.documents?.mapNotNull { it.toObject(CatalogItem::class.java)?.copy(id = it.id) }.orEmpty()
+                    trySend(list)
+                }
+            awaitClose { reg.remove() }
+        }
+    }
+
+    fun observeStoreShifts(storeId: String): Flow<List<Shift>> {
+        if (isUsingPlaceholderFirebase()) {
+            return LocalDemoMemory.shiftsFlow(storeId)
+        }
+        return callbackFlow {
+            val reg = storesRef.document(storeId).collection("shifts")
+                .orderBy("openedAt", Query.Direction.DESCENDING)
+                .limit(100)
+                .addSnapshotListener { snap, _ ->
+                    val list = snap?.documents?.mapNotNull { it.toObject(Shift::class.java)?.copy(id = it.id) }.orEmpty()
+                    trySend(list)
+                }
+            awaitClose { reg.remove() }
+        }
+    }
+
+    suspend fun saveCatalogProduct(
+        storeId: String,
+        name: String,
+        barcode: String,
+        referencePrice: Double,
+        note: String?,
+        trackStock: Boolean,
+        stock: Int
+    ): Result<Unit> = runCatching {
+        val normalizedKey = Normalizer.normalize(name.trim().lowercase(Locale("es", "PE")), Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .trim()
+        if (isUsingPlaceholderFirebase()) {
+            LocalDemoMemory.saveProduct(
+                storeId = storeId,
+                name = name.trim(),
+                normalizedKey = normalizedKey,
+                barcode = barcode.trim(),
+                referencePrice = referencePrice,
+                note = note?.trim()?.ifBlank { null },
+                trackStock = trackStock,
+                stock = stock.coerceAtLeast(0)
+            )
+            return@runCatching
+        }
+        storesRef.document(storeId).collection("catalog").document(normalizedKey)
+            .set(
+                mapOf(
+                    "name" to name.trim(),
+                    "normalizedKey" to normalizedKey,
+                    "barcode" to barcode.trim(),
+                    "referencePrice" to referencePrice,
+                    "note" to note?.trim()?.ifBlank { null },
+                    "trackStock" to trackStock,
+                    "stock" to if (trackStock) stock.coerceAtLeast(0) else 0,
+                    "lowStockThreshold" to 3,
+                    "updatedAt" to Timestamp.now()
+                ),
+                com.google.firebase.firestore.SetOptions.merge()
+            ).await()
+    }
+
+    suspend fun adjustProductStock(storeId: String, itemId: String, delta: Int): Result<Unit> = runCatching {
+        if (isUsingPlaceholderFirebase()) {
+            LocalDemoMemory.adjustStock(storeId, itemId, delta)
+            return@runCatching
+        }
+        storesRef.document(storeId).collection("catalog").document(itemId)
+            .update(
+                mapOf(
+                    "trackStock" to true,
+                    "stock" to FieldValue.increment(delta.toLong()),
+                    "updatedAt" to Timestamp.now()
+                )
+            ).await()
+    }
+
+    fun buildBackupJson(storeId: String): String = LocalDemoMemory.exportBackupJson(storeId)
+    fun restoreBackupJson(rawJson: String): Result<Unit> = runCatching { LocalDemoMemory.restoreBackupJson(rawJson) }
+    fun buildCsvSales(storeId: String): String = LocalDemoMemory.exportCsvSales(storeId)
+
+    fun observeShiftSales(storeId: String, shiftId: String): Flow<List<Sale>> =
+        if (isUsingPlaceholderFirebase()) {
+            callbackFlow {
+                LocalDemoMemory.salesFlow(storeId).collect { list ->
+                    trySend(list.filter { it.shiftId == shiftId })
+                }
+                awaitClose { }
+            }
+        } else {
+            callbackFlow {
+                val reg = storesRef.document(storeId).collection("sales")
+                    .whereEqualTo("shiftId", shiftId)
+                    .orderBy("createdAt", Query.Direction.DESCENDING)
+                    .limit(100)
+                    .addSnapshotListener { snap, _ ->
+                        val list = snap?.documents?.mapNotNull { it.toObject(Sale::class.java)?.copy(id = it.id) }.orEmpty()
+                        trySend(list)
+                    }
+                awaitClose { reg.remove() }
+            }
         }
 
-    fun observeShiftSales(storeId: String, shiftId: String): Flow<List<Sale>> = callbackFlow {
-        val reg = storesRef.document(storeId).collection("sales")
-            .whereEqualTo("shiftId", shiftId)
-            .orderBy("createdAt", Query.Direction.DESCENDING)
-            .limit(100)
-            .addSnapshotListener { snap, _ ->
-                val list = snap?.documents?.mapNotNull { it.toObject(Sale::class.java)?.copy(id = it.id) }.orEmpty()
-                trySend(list)
-            }
-        awaitClose { reg.remove() }
+    fun observeStoreSales(storeId: String): Flow<List<Sale>> {
+        if (isUsingPlaceholderFirebase()) {
+            return LocalDemoMemory.salesFlow(storeId)
+        }
+        return callbackFlow {
+            val reg = storesRef.document(storeId).collection("sales")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(200)
+                .addSnapshotListener { snap, _ ->
+                    val list = snap?.documents?.mapNotNull { it.toObject(Sale::class.java)?.copy(id = it.id) }.orEmpty()
+                    trySend(list)
+                }
+            awaitClose { reg.remove() }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -485,17 +686,202 @@ class FirestoreRepository(
 }
 
 /**
- * Respaldo en memoria solo cuando el APK aún compila con google-services.json placeholder.
- * Permite probar registro, tienda, ventas y pestaña Super Admin en el celular al instante.
+ * Persistencia offline local en SharedPreferences (org.json, cero librerías extra)
+ * para que ventas, turnos, productos, rubros y colaboradores sobrevivan aunque se cierre
+ * la app o se reinicie el teléfono sin internet o con google-services.json placeholder.
  */
 object LocalDemoMemory {
+    private const val PREFS_NAME = "vozcaja_offline_db_v1"
+    private const val KEY_JSON = "db_snapshot"
+    private const val KEY_LAST_EMAIL = "last_owner_email"
+
+    private var prefs: android.content.SharedPreferences? = null
     private val stores = mutableListOf<Store>()
     private val employees = mutableMapOf<String, MutableList<Employee>>()
+    private val salesByStore = mutableMapOf<String, kotlinx.coroutines.flow.MutableStateFlow<List<Sale>>>()
+    private val catalogByStore = mutableMapOf<String, kotlinx.coroutines.flow.MutableStateFlow<List<CatalogItem>>>()
+    private val shiftsByStore = mutableMapOf<String, kotlinx.coroutines.flow.MutableStateFlow<List<Shift>>>()
 
-    fun registerStore(email: String, name: String, whatsapp: String, pin: String): Store {
+    fun init(context: android.content.Context) {
+        if (prefs != null) return
+        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        loadFromPrefs()
+    }
+
+    fun getLastOwnerEmail(): String = prefs?.getString(KEY_LAST_EMAIL, "").orEmpty()
+
+    fun saveLastOwnerEmail(email: String) {
+        prefs?.edit()?.putString(KEY_LAST_EMAIL, email.trim().lowercase(Locale.US))?.apply()
+    }
+
+    fun findStore(storeId: String): Store? = stores.firstOrNull { it.id == storeId }
+
+    fun salesFlow(storeId: String): kotlinx.coroutines.flow.StateFlow<List<Sale>> =
+        salesByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+
+    fun catalogFlow(storeId: String): kotlinx.coroutines.flow.StateFlow<List<CatalogItem>> =
+        catalogByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+
+    fun shiftsFlow(storeId: String): kotlinx.coroutines.flow.StateFlow<List<Shift>> =
+        shiftsByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+
+    fun recordSale(
+        storeId: String,
+        shiftId: String,
+        employeeId: String,
+        employeeName: String,
+        rawVoiceText: String,
+        itemName: String,
+        amount: Double,
+        barcode: String? = null,
+        note: String? = null
+    ): Sale {
+        val now = Timestamp.now()
+        val sFlow = salesByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+        val sale = Sale(
+            id = "sale_${System.currentTimeMillis()}_${Random.nextInt(100, 999)}",
+            rawVoiceText = rawVoiceText,
+            itemName = itemName,
+            amount = amount,
+            employeeId = employeeId,
+            employeeName = employeeName,
+            shiftId = shiftId,
+            barcode = barcode,
+            note = note,
+            createdAt = now
+        )
+        sFlow.value = listOf(sale) + sFlow.value
+
+        // Actualizar acumulado del turno
+        val shFlow = shiftsByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+        val existingShift = shFlow.value.firstOrNull { it.id == shiftId }
+        if (existingShift != null) {
+            shFlow.value = shFlow.value.map {
+                if (it.id == shiftId) it.copy(totalSales = it.totalSales + amount, saleCount = it.saleCount + 1) else it
+            }
+        } else {
+            shFlow.value = listOf(
+                Shift(
+                    id = shiftId,
+                    employeeId = employeeId,
+                    employeeName = employeeName,
+                    openedAt = now,
+                    totalSales = amount,
+                    saleCount = 1
+                )
+            ) + shFlow.value
+        }
+
+        // Descuento automático progresivo de stock si existe producto con control activo
+        val norm = Normalizer.normalize(itemName.trim().lowercase(Locale("es", "PE")), Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .trim()
+        val cFlow = catalogByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+        cFlow.value = cFlow.value.map { item ->
+            if (item.normalizedKey == norm) {
+                item.copy(
+                    stock = if (item.trackStock) (item.stock - 1).coerceAtLeast(0) else item.stock,
+                    salesCount = item.salesCount + 1,
+                    totalRevenue = item.totalRevenue + amount,
+                    updatedAt = now
+                )
+            } else {
+                item
+            }
+        }
+
+        persistToPrefs()
+        return sale
+    }
+
+    fun closeShift(storeId: String, shiftId: String, sentWhatsapp: Boolean, closedWithoutWhatsapp: Boolean) {
+        val shFlow = shiftsByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+        val now = Timestamp.now()
+        val found = shFlow.value.any { it.id == shiftId }
+        if (found) {
+            shFlow.value = shFlow.value.map {
+                if (it.id == shiftId) {
+                    it.copy(closedAt = now, sentWhatsapp = sentWhatsapp, closedWithoutWhatsapp = closedWithoutWhatsapp)
+                } else {
+                    it
+                }
+            }
+        }
+        persistToPrefs()
+    }
+
+    fun saveProduct(
+        storeId: String,
+        name: String,
+        normalizedKey: String,
+        barcode: String,
+        referencePrice: Double,
+        note: String?,
+        trackStock: Boolean,
+        stock: Int
+    ) {
+        val cFlow = catalogByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+        val now = Timestamp.now()
+        val existing = cFlow.value.firstOrNull { it.normalizedKey == normalizedKey }
+        cFlow.value = if (existing != null) {
+            cFlow.value.map {
+                if (it.id == existing.id) {
+                    it.copy(
+                        name = name,
+                        barcode = barcode,
+                        referencePrice = referencePrice,
+                        note = note,
+                        trackStock = trackStock,
+                        stock = if (trackStock) stock else 0,
+                        updatedAt = now
+                    )
+                } else {
+                    it
+                }
+            }
+        } else {
+            listOf(
+                CatalogItem(
+                    id = "cat_${System.currentTimeMillis()}",
+                    name = name,
+                    normalizedKey = normalizedKey,
+                    barcode = barcode,
+                    referencePrice = referencePrice,
+                    note = note,
+                    trackStock = trackStock,
+                    stock = if (trackStock) stock else 0,
+                    lowStockThreshold = 3,
+                    salesCount = 1,
+                    totalRevenue = referencePrice,
+                    updatedAt = now
+                )
+            ) + cFlow.value
+        }
+        persistToPrefs()
+    }
+
+    fun adjustStock(storeId: String, itemId: String, delta: Int) {
+        val cFlow = catalogByStore.getOrPut(storeId) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+        val now = Timestamp.now()
+        cFlow.value = cFlow.value.map {
+            if (it.id == itemId) it.copy(trackStock = true, stock = (it.stock + delta).coerceAtLeast(0), updatedAt = now) else it
+        }
+        persistToPrefs()
+    }
+
+    fun registerStore(
+        email: String,
+        name: String,
+        whatsapp: String,
+        pin: String,
+        category: String = "Alimentos y bebidas",
+        subCategory: String = "Bodega / Minimarket",
+        rubricId: String = "food_retail",
+        accentColor: String = "#0E7C5B"
+    ): Store {
         val existing = stores.firstOrNull { it.ownerEmail.equals(email, ignoreCase = true) }
         if (existing != null) {
-            error("Ya existe una tienda local con $email (${existing.code}). Usa \"Ya tengo tienda\".")
+            error("Ya existe un negocio con $email (${existing.code}). Usa \"Ya tengo cuenta\".")
         }
         val prefix = name.filter { it.isLetter() }.uppercase(Locale.US).take(3).padEnd(3, 'X')
         val code = "$prefix-${(200..999).random()}A"
@@ -504,6 +890,10 @@ object LocalDemoMemory {
             id = "local_${System.currentTimeMillis()}",
             code = code,
             name = name,
+            category = category,
+            subCategory = subCategory,
+            rubricId = rubricId,
+            accentColor = accentColor,
             ownerUid = "local_uid_${email.hashCode()}",
             ownerEmail = email,
             whatsapp = whatsapp.ifBlank { "51999999999" },
@@ -515,12 +905,34 @@ object LocalDemoMemory {
             updatedAt = now
         )
         stores.add(0, store)
+        persistToPrefs()
         return store
+    }
+
+    fun updateStoreRubricAndColor(
+        storeId: String,
+        rubricId: String,
+        category: String,
+        subCategory: String,
+        accentColor: String
+    ): Store? {
+        val idx = stores.indexOfFirst { it.id == storeId }
+        if (idx < 0) return null
+        val updated = stores[idx].copy(
+            rubricId = rubricId,
+            category = category,
+            subCategory = subCategory,
+            accentColor = accentColor,
+            updatedAt = Timestamp.now()
+        )
+        stores[idx] = updated
+        persistToPrefs()
+        return updated
     }
 
     fun loginOwner(email: String, pin: String): Store {
         val store = stores.firstOrNull { it.ownerEmail.equals(email, ignoreCase = true) }
-            ?: error("Aún no creaste tu tienda en este dispositivo. Usa \"Registrar tienda\".")
+            ?: error("Aún no creaste tu negocio en este dispositivo. Usa \"Registrar negocio\".")
         if (!PinHasher.verifyPin(pin, store.pinHash)) {
             throw SecurityException("PIN de negocio incorrecto.")
         }
@@ -534,12 +946,17 @@ object LocalDemoMemory {
         val idx = stores.indexOfFirst { it.id == storeId }
         if (idx >= 0) {
             stores[idx] = stores[idx].copy(licenseStatus = status, licensePlan = plan, isAdminBlocked = blocked, updatedAt = Timestamp.now())
+            persistToPrefs()
         }
     }
 
     fun deleteStore(storeId: String) {
         stores.removeAll { it.id == storeId }
         employees.remove(storeId)
+        salesByStore.remove(storeId)
+        catalogByStore.remove(storeId)
+        shiftsByStore.remove(storeId)
+        persistToPrefs()
     }
 
     fun getEmployees(storeId: String): List<Employee> = employees[storeId]?.toList().orEmpty()
@@ -548,6 +965,7 @@ object LocalDemoMemory {
         val list = employees.getOrPut(storeId) { mutableListOf() }
         val emp = Employee(id = "emp_${System.currentTimeMillis()}", name = name, pinHash = pinHash, active = true, createdAt = Timestamp.now())
         list.add(0, emp)
+        persistToPrefs()
         return emp
     }
 
@@ -567,12 +985,242 @@ object LocalDemoMemory {
             employeeName = emp.name,
             openedAt = Timestamp.now()
         )
+        val shFlow = shiftsByStore.getOrPut(store.id) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }
+        shFlow.value = listOf(shift) + shFlow.value
+        persistToPrefs()
         return Pair(store, shift)
     }
 
     fun setEmployeeActive(storeId: String, empId: String, active: Boolean) {
         val list = employees[storeId] ?: return
         val idx = list.indexOfFirst { it.id == empId }
-        if (idx >= 0) list[idx] = list[idx].copy(active = active)
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(active = active)
+            persistToPrefs()
+        }
+    }
+
+    fun exportBackupJson(storeId: String): String {
+        val root = org.json.JSONObject()
+        root.put("version", 1)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val storesArr = org.json.JSONArray()
+        stores.filter { storeId.isBlank() || it.id == storeId }.forEach { s ->
+            storesArr.put(
+                org.json.JSONObject().apply {
+                    put("id", s.id); put("code", s.code); put("name", s.name)
+                    put("category", s.category); put("subCategory", s.subCategory)
+                    put("rubricId", s.rubricId); put("accentColor", s.accentColor)
+                    put("ownerUid", s.ownerUid); put("ownerEmail", s.ownerEmail)
+                    put("whatsapp", s.whatsapp); put("pinHash", s.pinHash)
+                    put("licenseStatus", s.licenseStatus); put("licensePlan", s.licensePlan)
+                    put("isAdminBlocked", s.isAdminBlocked)
+                    put("createdAtMs", s.createdAt?.toDate()?.time ?: System.currentTimeMillis())
+                }
+            )
+        }
+        root.put("stores", storesArr)
+
+        val empObj = org.json.JSONObject()
+        employees.filter { storeId.isBlank() || it.key == storeId }.forEach { (sid, list) ->
+            val arr = org.json.JSONArray()
+            list.forEach { e ->
+                arr.put(org.json.JSONObject().apply {
+                    put("id", e.id); put("name", e.name); put("pinHash", e.pinHash); put("active", e.active)
+                })
+            }
+            empObj.put(sid, arr)
+        }
+        root.put("employees", empObj)
+
+        val salesObj = org.json.JSONObject()
+        salesByStore.filter { storeId.isBlank() || it.key == storeId }.forEach { (sid, flow) ->
+            val arr = org.json.JSONArray()
+            flow.value.forEach { sl ->
+                arr.put(org.json.JSONObject().apply {
+                    put("id", sl.id); put("rawVoiceText", sl.rawVoiceText); put("itemName", sl.itemName)
+                    put("amount", sl.amount); put("employeeId", sl.employeeId); put("employeeName", sl.employeeName)
+                    put("shiftId", sl.shiftId); put("barcode", sl.barcode ?: ""); put("note", sl.note ?: "")
+                    put("createdAtMs", sl.createdAt?.toDate()?.time ?: System.currentTimeMillis())
+                })
+            }
+            salesObj.put(sid, arr)
+        }
+        root.put("sales", salesObj)
+
+        val shiftsObj = org.json.JSONObject()
+        shiftsByStore.filter { storeId.isBlank() || it.key == storeId }.forEach { (sid, flow) ->
+            val arr = org.json.JSONArray()
+            flow.value.forEach { sh ->
+                arr.put(org.json.JSONObject().apply {
+                    put("id", sh.id); put("employeeId", sh.employeeId); put("employeeName", sh.employeeName)
+                    put("openedAtMs", sh.openedAt?.toDate()?.time ?: 0L)
+                    put("closedAtMs", sh.closedAt?.toDate()?.time ?: 0L)
+                    put("totalSales", sh.totalSales); put("saleCount", sh.saleCount)
+                    put("sentWhatsapp", sh.sentWhatsapp); put("closedWithoutWhatsapp", sh.closedWithoutWhatsapp)
+                })
+            }
+            shiftsObj.put(sid, arr)
+        }
+        root.put("shifts", shiftsObj)
+
+        val catObj = org.json.JSONObject()
+        catalogByStore.filter { storeId.isBlank() || it.key == storeId }.forEach { (sid, flow) ->
+            val arr = org.json.JSONArray()
+            flow.value.forEach { c ->
+                arr.put(org.json.JSONObject().apply {
+                    put("id", c.id); put("name", c.name); put("normalizedKey", c.normalizedKey)
+                    put("barcode", c.barcode); put("referencePrice", c.referencePrice)
+                    put("note", c.note ?: ""); put("trackStock", c.trackStock); put("stock", c.stock)
+                    put("lowStockThreshold", c.lowStockThreshold)
+                    put("salesCount", c.salesCount); put("totalRevenue", c.totalRevenue)
+                })
+            }
+            catObj.put(sid, arr)
+        }
+        root.put("catalog", catObj)
+        return root.toString()
+    }
+
+    fun restoreBackupJson(rawJson: String) {
+        val root = org.json.JSONObject(rawJson)
+        val storesArr = root.optJSONArray("stores") ?: return
+        stores.clear()
+        for (i in 0 until storesArr.length()) {
+            val o = storesArr.getJSONObject(i)
+            stores.add(
+                Store(
+                    id = o.getString("id"),
+                    code = o.getString("code"),
+                    name = o.getString("name"),
+                    category = o.optString("category", "Alimentos y bebidas"),
+                    subCategory = o.optString("subCategory", "Bodega / Minimarket"),
+                    rubricId = o.optString("rubricId", "food_retail"),
+                    accentColor = o.optString("accentColor", "#0E7C5B"),
+                    ownerUid = o.optString("ownerUid"),
+                    ownerEmail = o.optString("ownerEmail"),
+                    whatsapp = o.optString("whatsapp"),
+                    pinHash = o.optString("pinHash"),
+                    licenseStatus = o.optString("licenseStatus", LicenseStatus.ACTIVE),
+                    licensePlan = o.optString("licensePlan", LicensePlan.FREE_TRIAL),
+                    isAdminBlocked = o.optBoolean("isAdminBlocked", false),
+                    createdAt = Timestamp(java.util.Date(o.optLong("createdAtMs", System.currentTimeMillis())))
+                )
+            )
+        }
+        root.optJSONObject("employees")?.let { obj ->
+            obj.keys().forEach { sid ->
+                val arr = obj.getJSONArray(sid)
+                val list = mutableListOf<Employee>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(Employee(o.getString("id"), o.getString("name"), o.getString("pinHash"), o.optBoolean("active", true)))
+                }
+                employees[sid] = list
+            }
+        }
+        root.optJSONObject("sales")?.let { obj ->
+            obj.keys().forEach { sid ->
+                val arr = obj.getJSONArray(sid)
+                val list = mutableListOf<Sale>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        Sale(
+                            id = o.getString("id"),
+                            rawVoiceText = o.optString("rawVoiceText"),
+                            itemName = o.optString("itemName"),
+                            amount = o.optDouble("amount", 0.0),
+                            employeeId = o.optString("employeeId"),
+                            employeeName = o.optString("employeeName"),
+                            shiftId = o.optString("shiftId"),
+                            barcode = o.optString("barcode").ifBlank { null },
+                            note = o.optString("note").ifBlank { null },
+                            createdAt = Timestamp(java.util.Date(o.optLong("createdAtMs", System.currentTimeMillis())))
+                        )
+                    )
+                }
+                salesByStore.getOrPut(sid) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }.value = list
+            }
+        }
+        root.optJSONObject("shifts")?.let { obj ->
+            obj.keys().forEach { sid ->
+                val arr = obj.getJSONArray(sid)
+                val list = mutableListOf<Shift>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val openMs = o.optLong("openedAtMs", 0L)
+                    val closeMs = o.optLong("closedAtMs", 0L)
+                    list.add(
+                        Shift(
+                            id = o.getString("id"),
+                            employeeId = o.optString("employeeId"),
+                            employeeName = o.optString("employeeName"),
+                            openedAt = if (openMs > 0L) Timestamp(java.util.Date(openMs)) else null,
+                            closedAt = if (closeMs > 0L) Timestamp(java.util.Date(closeMs)) else null,
+                            totalSales = o.optDouble("totalSales", 0.0),
+                            saleCount = o.optInt("saleCount", 0),
+                            sentWhatsapp = o.optBoolean("sentWhatsapp", false),
+                            closedWithoutWhatsapp = o.optBoolean("closedWithoutWhatsapp", false)
+                        )
+                    )
+                }
+                shiftsByStore.getOrPut(sid) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }.value = list
+            }
+        }
+        root.optJSONObject("catalog")?.let { obj ->
+            obj.keys().forEach { sid ->
+                val arr = obj.getJSONArray(sid)
+                val list = mutableListOf<CatalogItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        CatalogItem(
+                            id = o.getString("id"),
+                            name = o.optString("name"),
+                            normalizedKey = o.optString("normalizedKey"),
+                            barcode = o.optString("barcode"),
+                            referencePrice = o.optDouble("referencePrice", 0.0),
+                            note = o.optString("note").ifBlank { null },
+                            trackStock = o.optBoolean("trackStock", false),
+                            stock = o.optInt("stock", 0),
+                            lowStockThreshold = o.optInt("lowStockThreshold", 3),
+                            salesCount = o.optInt("salesCount", 0),
+                            totalRevenue = o.optDouble("totalRevenue", 0.0)
+                        )
+                    )
+                }
+                catalogByStore.getOrPut(sid) { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }.value = list
+            }
+        }
+        persistToPrefs()
+    }
+
+    fun exportCsvSales(storeId: String): String {
+        val sb = StringBuilder("Fecha,Producto,Monto_Soles,Responsable,Texto_Voz,Codigo\n")
+        val fmt = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("es", "PE"))
+        salesByStore[storeId]?.value.orEmpty().forEach { sl ->
+            val date = sl.createdAt?.toDate()?.let { fmt.format(it) }.orEmpty()
+            val clean = { v: String -> "\"${v.replace("\"", "\"\"")}\"" }
+            sb.append(clean(date)).append(",")
+                .append(clean(sl.itemName)).append(",")
+                .append(String.format(Locale.US, "%.2f", sl.amount)).append(",")
+                .append(clean(sl.employeeName)).append(",")
+                .append(clean(sl.rawVoiceText)).append(",")
+                .append(clean(sl.barcode.orEmpty())).append("\n")
+        }
+        return sb.toString()
+    }
+
+    private fun persistToPrefs() {
+        runCatching {
+            prefs?.edit()?.putString(KEY_JSON, exportBackupJson(""))?.apply()
+        }
+    }
+
+    private fun loadFromPrefs() {
+        val raw = prefs?.getString(KEY_JSON, null) ?: return
+        runCatching { restoreBackupJson(raw) }
     }
 }
